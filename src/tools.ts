@@ -1,0 +1,165 @@
+import { z } from 'zod';
+import {
+  APPROVALS,
+  MAX_ITEM_QUANTITY,
+  type MenuResult,
+  type SearchResult,
+} from './catalog.js';
+import type { Cart, OrderingService, PlaceResult, Preview, TrackedOrder } from './commerce.js';
+import { formatZodError, HttpError } from './http/errors.js';
+import {
+  timeSuggestions,
+  weatherSuggestions,
+  type TimeSuggestionsResult,
+  type WeatherSuggestionsResult,
+} from './suggestions.js';
+
+export const definitions = {
+  suggest_by_time: {
+    description:
+      'Suggest eligible available dishes for the current local time, using the customer\u2019s saved city and food preferences.',
+    schema: z.object({}),
+  },
+  suggest_by_weather: {
+    description:
+      'Suggest eligible dishes for current weather and time in the saved city. If weather is unavailable, use the stated fallback.',
+    schema: z.object({}),
+  },
+  search_restaurants: {
+    description:
+      'Search eligible dishes. Use cuisine for categories: South Indian, North Indian, Chinese, Street Food, Biryani, Healthy, Seafood, Desserts. For sweets, dessert, mithai or meetha use cuisine="Desserts" and omit query. Use query only for a specific dish or restaurant name, e.g. "gulab jamun" or "Sweet House". Never search phrases like "sweet dishes", "desser dishes", "food options" or whole sentences. For general requests omit query and cuisine. Use min_spice for spicy requests, max_eta_minutes for speed and structured price fields for budget. Use include_over_budget only when the customer asks to consider spending over their saved budget.',
+    schema: z.object({
+      query: z.string().optional(),
+      city: z.string().optional(),
+      cuisine: z.string().optional(),
+      min_price: z.number().nonnegative().optional(),
+      max_price: z.number().positive().optional(),
+      max_eta_minutes: z.number().positive().optional(),
+      min_spice: z.number().int().min(1).max(5).optional(),
+      max_spice: z.number().int().min(1).max(5).optional(),
+      veg_only: z.boolean().optional(),
+      include_over_budget: z.boolean().optional(),
+      min_rating: z.number().min(0).max(5).optional(),
+      limit: z.number().int().min(1).max(MAX_ITEM_QUANTITY).optional(),
+    }),
+  },
+  get_menu: {
+    description: 'Get a restaurant menu with dietary blocks',
+    schema: z.object({ restaurant_id: z.string() }),
+  },
+  add_to_cart: {
+    description: 'Set absolute dish quantity in the cart; zero removes the dish',
+    schema: z.object({
+      dish_id: z.string(),
+      quantity: z.number().int().min(0).max(MAX_ITEM_QUANTITY),
+    }),
+  },
+  view_cart: {
+    description: 'View the current cart',
+    schema: z.object({}),
+  },
+  preview_order: {
+    description: 'Preview the current cart before explicit customer approval',
+    schema: z.object({}),
+  },
+  place_order: {
+    description:
+      'Place an approved preview. If over budget, the first approve accepts the budget exception only; obtain a separate order approval. Above \u20b92,000 obtain another separate confirmation.',
+    schema: z.object({
+      preview_id: z.string(),
+      approval: z.enum(APPROVALS),
+    }),
+  },
+  track_order: {
+    description: 'Track your order',
+    schema: z.object({ order_id: z.string() }),
+  },
+  cancel_order: {
+    description: 'Cancel your eligible order',
+    schema: z.object({ order_id: z.string() }),
+  },
+} as const;
+
+export type ToolName = keyof typeof definitions;
+
+export type ToolResultMap = {
+  suggest_by_time: TimeSuggestionsResult;
+  suggest_by_weather: WeatherSuggestionsResult;
+  search_restaurants: SearchResult[];
+  get_menu: MenuResult;
+  add_to_cart: Cart;
+  view_cart: Cart;
+  preview_order: Preview;
+  place_order: PlaceResult;
+  track_order: TrackedOrder;
+  cancel_order: TrackedOrder;
+};
+
+export type AnyToolResult = ToolResultMap[ToolName];
+
+function parseInput<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> {
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) {
+    throw new HttpError(400, `Invalid arguments: ${formatZodError(parsed.error)}`);
+  }
+  return parsed.data;
+}
+
+export function runTool<K extends ToolName>(
+  service: OrderingService,
+  uid: string,
+  name: K,
+  input: unknown,
+): Promise<ToolResultMap[K]>;
+export function runTool(
+  service: OrderingService,
+  uid: string,
+  name: string,
+  input: unknown,
+): Promise<AnyToolResult>;
+export async function runTool(service: OrderingService, uid: string, name: string, input: unknown): Promise<AnyToolResult> {
+  switch (name) {
+    case 'suggest_by_time': {
+      parseInput(definitions.suggest_by_time.schema, input);
+      return timeSuggestions(service, uid);
+    }
+    case 'suggest_by_weather': {
+      parseInput(definitions.suggest_by_weather.schema, input);
+      return await weatherSuggestions(service, uid);
+    }
+    case 'search_restaurants': {
+      const args = parseInput(definitions.search_restaurants.schema, input);
+      return service.search(uid, args);
+    }
+    case 'get_menu': {
+      const args = parseInput(definitions.get_menu.schema, input);
+      return service.menu(uid, args.restaurant_id);
+    }
+    case 'add_to_cart': {
+      const args = parseInput(definitions.add_to_cart.schema, input);
+      return service.setCartItem(uid, args.dish_id, args.quantity);
+    }
+    case 'view_cart': {
+      parseInput(definitions.view_cart.schema, input);
+      return service.cart(uid);
+    }
+    case 'preview_order': {
+      parseInput(definitions.preview_order.schema, input);
+      return service.preview(uid);
+    }
+    case 'place_order': {
+      const args = parseInput(definitions.place_order.schema, input);
+      return service.place(uid, args.preview_id, args.approval);
+    }
+    case 'track_order': {
+      const args = parseInput(definitions.track_order.schema, input);
+      return service.track(uid, args.order_id);
+    }
+    case 'cancel_order': {
+      const args = parseInput(definitions.cancel_order.schema, input);
+      return service.cancel(uid, args.order_id);
+    }
+    default:
+      throw new HttpError(404, `Unknown tool: ${name}`);
+  }
+}
