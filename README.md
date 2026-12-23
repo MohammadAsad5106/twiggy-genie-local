@@ -177,7 +177,7 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 | Detected guardrail violations | **0** |
 | Average tool calls per intent | 1.15 |
 | p50 latency (full multi-turn incl. confirmations) | 3,531 ms |
-| Total tokens (input / output) | 243,744 / 14,124 |
+| Estimated cost (40 intents, uncached) | **$0.0901** (~$0.0023 / intent at $0.30/1M in, $1.20/1M out) |
 
 ---
 
