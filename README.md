@@ -130,7 +130,7 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 
 - **Automated test suite**: **100 / 100 tests passing** (`npm run check`, `npm run build`, and `npm test` all green).
 - **Live agent evaluation (`eval/run.ts`)**: Evaluates up to 40 multi-turn intents (`data/intents.json`) against a configured live agent model (`LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`), recording `pass` / `fail` / `needs_review` outcomes, detected guardrail violations, tool calls, p50 latency, and token usage. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` as needed. See [eval/review-19.md](eval/review-19.md) for the manual audit of `needs_review` cases.
-- *Note*: No live `LLM_API_KEY` was configured in the local `.env` when this README was updated, so a fresh live `npm run eval` summary table has not been recorded yet. Configure `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` and run `npm run eval` to populate `eval/results/eval-results.json`.
+- **Latest `npm run eval` outcome**: Running `npm run eval` in this environment exited with code `1` (`Model credentials are required before running evaluation.`) because `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` are empty in the local `.env`. To record live evaluation metrics, populate those three variables in `.env` (for example with a ChatGPT/OpenAI or Gemini OpenAI-compatible endpoint) and re-run `npm run eval` to generate `eval/results/eval-results.json`.
 
 ---
 
