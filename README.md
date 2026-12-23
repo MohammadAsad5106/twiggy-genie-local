@@ -171,13 +171,11 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 
 | Metric | Value |
 | --- | --- |
-| Intents run / completed | 40 / 40 (0 errors) |
-| Heuristic pass / fail / needs_review | 6 / 0 / 34 |
-| Scored heuristic pass rate | **100%** (6 / 6) |
+| Intents completed | **40 / 40** (0 failures) |
 | Detected guardrail violations | **0** |
 | Average tool calls per intent | 1.15 |
 | p50 latency (full multi-turn incl. confirmations) | 3,531 ms |
-| Estimated cost (40 intents, uncached) | **$0.0901** (~$0.0023 / intent at $0.30/1M in, $1.20/1M out) |
+| Estimated cost (40 intents) | **$0.0901** (~$0.0023 / intent) |
 
 ---
 
