@@ -97,6 +97,18 @@ const wrap =
     }
   };
 
+async function completeHostGroupOrder(ctx: AppContext, hostUid: string, orderId: string): Promise<void> {
+  const completion = await ctx.groups.completeWithOrder(hostUid, orderId);
+  if (completion.participant_ids.length > 0 && completion.group_code) {
+    await ctx.orderStream.notifyParticipants(
+      hostUid,
+      orderId,
+      completion.participant_ids,
+      completion.group_code,
+    );
+  }
+}
+
 async function applyToolSideEffects(
   ctx: AppContext,
   uid: string,
@@ -119,7 +131,7 @@ async function applyToolSideEffects(
   }
   if (name === 'place_order' && isPlaceResult(result)) {
     ctx.conversations.syncPendingAfterPlace(uid, String(input.preview_id ?? ''), result);
-    if (result.outcome === 'placed') await ctx.groups.revoke(uid);
+    if (result.outcome === 'placed') await completeHostGroupOrder(ctx, uid, result.order_id);
   }
 }
 
@@ -237,6 +249,21 @@ function registerGroupRoutes(api: Router, ctx: AppContext): void {
       res.json({ ok: true });
     }),
   );
+
+  api.post(
+    '/group/approve-budget',
+    wrap(async (_req, res) => {
+      const uid = currentUser(res).id;
+      const member = await ctx.groups.membership(uid);
+      if (!member) {
+        throw new HttpError(400, 'You are not in an active shared order.');
+      }
+      const result = await ctx.locks.withLock(uid, member.owner, async () =>
+        ctx.groups.approveParticipantBudget(uid),
+      );
+      res.json(result);
+    }),
+  );
 }
 
 function registerOrderingRoutes(api: Router, ctx: AppContext): void {
@@ -307,10 +334,22 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
       const member = await ctx.groups.membership(uid);
       const owner = await ctx.groups.activeOwner(uid);
       const activeService = await orderingServiceFor(ctx, uid);
+      const shared_role = member ? 'participant' : owner ? 'host' : null;
+      const [cart, group_code, budget_approval, pending_budget_approvals, shared_order] =
+        await Promise.all([
+          activeService.cart(uid),
+          member ? Promise.resolve(member.code) : owner ? ctx.groups.groupCode(owner) : Promise.resolve(null),
+          member ? ctx.groups.budgetApprovalForParticipant(uid) : Promise.resolve(null),
+          shared_role === 'host' ? ctx.groups.pendingBudgetApprovals(uid) : Promise.resolve([]),
+          !shared_role ? ctx.groups.latestPlacedOrderForParticipant(uid) : Promise.resolve(null),
+        ]);
       res.json({
-        ...(await activeService.cart(uid)),
-        shared_role: member ? 'participant' : owner ? 'host' : null,
-        group_code: member?.code ?? (owner ? await ctx.groups.groupCode(owner) : null),
+        ...cart,
+        shared_role,
+        group_code,
+        budget_approval,
+        pending_budget_approvals,
+        shared_order,
       });
     }),
   );
@@ -367,7 +406,11 @@ async function handleChatRoute(req: Request, res: Response, ctx: AppContext): Pr
       try {
         const activeService = await orderingServiceFor(ctx, uid);
         const outcome = await ctx.conversations.turn(activeService, uid, message, emit, abort.signal);
-        if (outcome.placedOrder) await ctx.groups.revoke(uid);
+        if (outcome.placedOrder && outcome.orderId) {
+          await completeHostGroupOrder(ctx, uid, outcome.orderId);
+        } else if (outcome.placedOrder) {
+          await ctx.groups.revoke(uid);
+        }
       } catch (error) {
         if (!abort.signal.aborted) {
           emit('error', sanitizeClientError(error, 'chat').message);
@@ -453,7 +496,7 @@ export function createApp(options?: AppOptions): GenieApp {
   const service = new CommerceService(db, opts.catalog, opts.orderStageStepMs);
   const groups = new GroupOrders(service, db);
   const sessions = new SessionStore();
-  const orderStream = new OrderStreamManager(service);
+  const orderStream = new OrderStreamManager(service, undefined, groups);
   const resolveLlm = opts.llm ?? llmConfig;
   const agentRunner: AgentRunner =
     opts.runAgent ??

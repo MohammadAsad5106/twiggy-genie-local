@@ -103,6 +103,82 @@ export class ParticipantOrderingService implements OrderingService {
   }
 }
 
+export class HostGroupOrderingService implements OrderingService {
+  constructor(
+    private readonly service: CommerceService,
+    private readonly groups: GroupOrders,
+    private readonly hostUid: string,
+  ) {}
+
+  getCatalog(): Catalog {
+    return this.service.getCatalog();
+  }
+
+  profile(uid: string): Promise<Profile> {
+    return this.service.profile(uid);
+  }
+
+  search(uid: string, query?: SearchQuery): Promise<SearchResult[]> {
+    return this.service.search(uid, query);
+  }
+
+  menu(uid: string, restaurantId: string): Promise<MenuResult> {
+    return this.service.menu(uid, restaurantId);
+  }
+
+  cart(uid: string): Promise<Cart> {
+    return this.service.cart(uid);
+  }
+
+  setCartItem(uid: string, dishId: string, quantity: number): Promise<Cart> {
+    return this.service.setCartItem(uid, dishId, quantity);
+  }
+
+  preview(uid: string): Promise<Preview> {
+    return this.service.preview(uid);
+  }
+
+  async place(uid: string, previewId: string, approval: Approval): Promise<PlaceResult> {
+    if (uid !== this.hostUid) {
+      throw new HttpError(403, 'Host service is bound to a different user.');
+    }
+    await this.groups.assertNoPendingBudgetApprovals(this.hostUid);
+    return this.service.place(uid, previewId, approval);
+  }
+
+  reject(uid: string, previewId: string): Promise<{ rejected: true }> {
+    return this.service.reject(uid, previewId);
+  }
+
+  invalidatePreviews(uid: string): Promise<void> {
+    return this.service.invalidatePreviews(uid);
+  }
+
+  recentOrders(uid: string, limit?: number): Promise<TrackedOrder[]> {
+    return this.service.recentOrders(uid, limit);
+  }
+
+  orderPreferences(uid: string, restaurantQuery?: string): Promise<OrderPreferences> {
+    return this.service.orderPreferences(uid, restaurantQuery);
+  }
+
+  orderUsual(uid: string, restaurantQuery?: string): Promise<UsualOrderPreview> {
+    return this.service.orderUsual(uid, restaurantQuery);
+  }
+
+  repeatLast(uid: string): Promise<Preview> {
+    return this.service.repeatLast(uid);
+  }
+
+  track(uid: string, orderId: string): Promise<TrackedOrder> {
+    return this.service.track(uid, orderId);
+  }
+
+  cancel(uid: string, orderId: string): Promise<TrackedOrder> {
+    return this.service.cancel(uid, orderId);
+  }
+}
+
 export async function groupService(
   service: CommerceService,
   groups: GroupOrders,
@@ -110,6 +186,11 @@ export async function groupService(
   onCartMutated?: (hostUid: string) => void,
 ): Promise<OrderingService> {
   const member = await groups.membership(user);
-  if (!member) return service;
-  return new ParticipantOrderingService(service, groups, member.owner, user, onCartMutated);
+  if (member) {
+    return new ParticipantOrderingService(service, groups, member.owner, user, onCartMutated);
+  }
+  if (await groups.groupCode(user)) {
+    return new HostGroupOrderingService(service, groups, user);
+  }
+  return service;
 }
