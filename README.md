@@ -183,6 +183,42 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 
 ---
 
+## AI Usage Log
+
+AI tools were used extensively throughout the development of Twiggy Genie, primarily as planning assistants, coding agents, and debugging partners.
+
+### Models Used
+
+- **GPT-6.1 Terra:** The primary model used for implementation. It handled most of the code generation, feature development, refactoring, and debugging through an agent-assisted workflow.
+- **GPT-6.1 Astra and Neon:** Used primarily during planning, architectural discussions, evaluating different approaches, breaking down requirements, and refining implementation strategies.
+
+### How AI Was Used
+
+**Planning and Architecture**
+
+I worked with AI to develop the planning documents for the project. This included defining the system architecture, breaking the requirements into individual components, deciding implementation order, and establishing the responsibilities and interfaces of different modules.
+The plan files served as the reference for subsequent implementation, and I used them to guide the coding agents throughout development.
+
+** Code Generation and Implementation**
+
+AI coding agents were responsible for implementing most of the application. This included:
+
+Most implementation code was generated through iterative instructions to the coding agents rather than manually written line by line.
+
+** Debugging and Iterative Development**
+My involvement was particularly important when the coding agent encountered errors or started relying on previous conversation context that was no longer relevant. In some instances, this caused it to deviate from the intended implementation sequence or repeat earlier decisions. I intervened by correcting the context, clarifying requirements, redirecting the agent to the relevant planning documents, and ensuring that implementation continued in the intended order.
+
+### My Contribution
+
+My role was primarily focused on project direction, planning, technical decision-making, and supervising AI-assisted implementation.
+
+I defined the overall requirements and functionality, authored the planning documents with AI assistance, selected and refined architectural approaches, guided the implementation process, reviewed generated solutions, and intervened when the agent produced incorrect or inconsistent results.
+
+AI generated the majority of the implementation, but the development process remained iterative and directed rather than being a single autonomous generation. I was responsible for deciding what needed to be built, how the components should fit together, identifying deviations from the intended design, and directing subsequent changes.
+
+**Overall, Twiggy Genie was developed using an AI-assisted, agent-driven development workflow, with human-led planning, supervision, and iterative problem-solving.**
+
+
 ## Deployment
 
 Includes a multi-stage [Dockerfile](Dockerfile) and [render.yaml](render.yaml) blueprint for deploying the web UI (`/`), REST API (`/api`), live SSE stream (`/api/orders/stream`), and MCP endpoint (`/mcp`) on Render with PostgreSQL (e.g., Neon).
