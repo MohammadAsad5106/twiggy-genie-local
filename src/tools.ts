@@ -7,6 +7,7 @@ import {
 } from './catalog.js';
 import type { Cart, OrderingService, PlaceResult, Preview, TrackedOrder } from './commerce.js';
 import { formatZodError, HttpError } from './http/errors.js';
+import type { OrderPreferences } from './preferences.js';
 import {
   timeSuggestions,
   weatherSuggestions,
@@ -24,6 +25,13 @@ export const definitions = {
     description:
       'Suggest eligible dishes for current weather and time in the saved city. If weather is unavailable, use the stated fallback.',
     schema: z.object({}),
+  },
+  get_usual_orders: {
+    description:
+      'Get the customer\u2019s preference memory from past non-cancelled orders: favorite cuisines, typical spend, favorite dishes, and usual order per restaurant (validated against current diet, allergens, city and availability). Pass restaurant_name when the customer mentions a specific restaurant (e.g. "Meghana\u2019s").',
+    schema: z.object({
+      restaurant_name: z.string().optional(),
+    }),
   },
   search_restaurants: {
     description:
@@ -85,6 +93,7 @@ export type ToolName = keyof typeof definitions;
 export type ToolResultMap = {
   suggest_by_time: TimeSuggestionsResult;
   suggest_by_weather: WeatherSuggestionsResult;
+  get_usual_orders: OrderPreferences;
   search_restaurants: SearchResult[];
   get_menu: MenuResult;
   add_to_cart: Cart;
@@ -126,6 +135,10 @@ export async function runTool(service: OrderingService, uid: string, name: strin
     case 'suggest_by_weather': {
       parseInput(definitions.suggest_by_weather.schema, input);
       return await weatherSuggestions(service, uid);
+    }
+    case 'get_usual_orders': {
+      const args = parseInput(definitions.get_usual_orders.schema, input);
+      return service.orderPreferences(uid, args.restaurant_name);
     }
     case 'search_restaurants': {
       const args = parseInput(definitions.search_restaurants.schema, input);

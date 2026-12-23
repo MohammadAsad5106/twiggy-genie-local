@@ -212,3 +212,18 @@ summary {cursor:pointer}
 #group-share:hover,#group-open:hover,#group-leave:hover {background:#f8f2ea}
 #group-leave {color:var(--muted)}
 @media (max-width:420px) {.group-actions {grid-template-columns:1fr} #group-revoke {width:100%}}
+
+.order-card-badge.is-delivered {color:#16542d;background:#d1f2dc}
+.order-card-badge.is-cancelled {color:#9b2218;background:#fde5e3}
+.order-tracker {list-style:none;padding:0;margin:14px 0 8px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+.order-step {font-size:12px;font-weight:600;color:var(--muted);text-align:center;padding:6px 4px;border-radius:8px;background:#f7f2ea;border:1px solid var(--line)}
+.order-step.done {color:#215e37;background:#e6f6ec;border-color:#bfe3cb}
+.order-step.active {color:white;background:var(--red);border-color:var(--red)}
+.order-tracker.is-cancelled .order-step {opacity:.5}
+.order-card-status {font-size:14px;font-weight:600;color:var(--ink);margin-bottom:4px}
+.order-update {display:flex;align-items:center;gap:10px;padding:10px 16px;border-radius:14px;background:#fff8e6;border:1px solid #f0dc9e;font-size:14px}
+.order-update.is-delivered {background:#e8f7ed;border-color:#bfe3cb}
+.order-update.is-cancelled {background:#fdeceb;border-color:#f2c2be}
+.order-update-label {font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.06em;color:var(--red);white-space:nowrap}
+.order-update.is-delivered .order-update-label {color:#215e37}
+#usual-prompt {background:#e6f6ec;border-color:#b8dfc5}

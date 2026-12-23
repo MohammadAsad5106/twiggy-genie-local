@@ -22,6 +22,7 @@ import {
 } from './catalog.js';
 import { createDatabase, type Database, type Queryable } from './db.js';
 import { HttpError, isPlainObject } from './http/errors.js';
+import { deriveOrderPreferences, type OrderPreferences } from './preferences.js';
 
 export type CartItem = {
   dish_id: string;
@@ -66,6 +67,25 @@ export type TrackedOrder = {
   cart: Cart;
 };
 
+export type OrderSnapshot = TrackedOrder & {
+  created: number;
+  restaurant_name: string | null;
+  eta_minutes: number | null;
+};
+
+export type UsualOrderPreview = {
+  preview: Preview;
+  restaurant_name: string;
+};
+
+export type OrderChangeEvent = {
+  type: 'placed' | 'cancelled';
+  uid: string;
+  orderId: string;
+};
+
+export type OrderChangeListener = (event: OrderChangeEvent) => void;
+
 export type AuthResult = {
   id: string;
   token: string;
@@ -91,6 +111,8 @@ export interface OrderingService {
   reject(uid: string, previewId: string): Promise<{ rejected: true }>;
   invalidatePreviews(uid: string): Promise<void>;
   recentOrders(uid: string, limit?: number): Promise<TrackedOrder[]>;
+  orderPreferences(uid: string, restaurantQuery?: string): Promise<OrderPreferences>;
+  orderUsual(uid: string, restaurantQuery?: string): Promise<UsualOrderPreview>;
   repeatLast(uid: string): Promise<Preview>;
   track(uid: string, orderId: string): Promise<TrackedOrder>;
   cancel(uid: string, orderId: string): Promise<TrackedOrder>;
@@ -128,7 +150,8 @@ type OrderRow = { id: string; cart: string; created: number | string; cancelled:
 const MS_PER_SECOND = 1_000;
 const PREVIEW_TTL_SECONDS = 300;
 const PREVIEW_TTL_MS = PREVIEW_TTL_SECONDS * MS_PER_SECOND;
-const ORDER_STAGE_STEP_MS = 20_000;
+export const DEFAULT_ORDER_STAGE_STEP_MS = 20_000;
+const PREFERENCE_HISTORY_LIMIT = 50;
 const MAX_PASSWORD_LENGTH = 256;
 const ALLERGEN_NOTICE = 'Dataset labels do not guarantee allergen safety.';
 
@@ -156,9 +179,15 @@ export class CommerceService implements OrderingService {
   private readonly db: Database;
   private readonly ownsDb: boolean;
   private readonly catalog: Catalog;
+  private readonly orderStageStepMs: number;
+  private readonly orderListeners = new Set<OrderChangeListener>();
   private schemaReady: Promise<void> | null = null;
 
-  constructor(dbOrUrl: string | Database = process.env.DATABASE_URL || '', catalog?: Catalog) {
+  constructor(
+    dbOrUrl: string | Database = process.env.DATABASE_URL || '',
+    catalog?: Catalog,
+    orderStageStepMs = DEFAULT_ORDER_STAGE_STEP_MS,
+  ) {
     if (typeof dbOrUrl === 'string') {
       this.db = createDatabase(dbOrUrl);
       this.ownsDb = true;
@@ -167,6 +196,28 @@ export class CommerceService implements OrderingService {
       this.ownsDb = false;
     }
     this.catalog = catalog ?? loadDefaultCatalog();
+    this.orderStageStepMs = orderStageStepMs;
+  }
+
+  getOrderStageStepMs(): number {
+    return this.orderStageStepMs;
+  }
+
+  onOrderChange(listener: OrderChangeListener): () => void {
+    this.orderListeners.add(listener);
+    return () => {
+      this.orderListeners.delete(listener);
+    };
+  }
+
+  private emitOrderChange(event: OrderChangeEvent): void {
+    for (const listener of this.orderListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Never let a stream subscriber error break commerce operations.
+      }
+    }
   }
 
   init(): Promise<void> {
@@ -250,10 +301,31 @@ export class CommerceService implements OrderingService {
     const cancelled = Number(row.cancelled);
     const stageIndex = Math.min(
       ORDER_STATUSES.length - 1,
-      Math.max(0, Math.floor((Date.now() - created) / ORDER_STAGE_STEP_MS)),
+      Math.max(0, Math.floor((Date.now() - created) / this.orderStageStepMs)),
     );
     const status: OrderStatus = cancelled ? 'CANCELLED' : ORDER_STATUSES[stageIndex];
     return { order_id: row.id, status, cart: parseJson<Cart>(row.cart, 'order cart') };
+  }
+
+  private toOrderSnapshot(row: OrderRow, profile?: Profile): OrderSnapshot {
+    const tracked = this.toTrackedOrder(row);
+    const restaurant = tracked.cart.restaurant_id
+      ? this.catalog.restaurantsById.get(tracked.cart.restaurant_id)
+      : undefined;
+    let eta_minutes: number | null = null;
+    if (restaurant && profile && tracked.cart.items.length) {
+      try {
+        eta_minutes = this.computeEta(tracked.cart, profile, restaurant);
+      } catch {
+        eta_minutes = null;
+      }
+    }
+    return {
+      ...tracked,
+      created: Number(row.created),
+      restaurant_name: restaurant?.name ?? null,
+      eta_minutes,
+    };
   }
 
   async register(email: string, password: string, rawProfile: unknown): Promise<AuthResult> {
@@ -486,7 +558,7 @@ export class CommerceService implements OrderingService {
 
   async place(uid: string, previewId: string, approval: Approval): Promise<PlaceResult> {
     await this.init();
-    return this.db.transaction(async tx => {
+    const result = await this.db.transaction(async tx => {
       const { rows } = await tx.query<PreviewRow>(
         'SELECT id, user_id, cart, expires, stage, used FROM previews WHERE id = $1 AND user_id = $2 FOR UPDATE',
         [previewId, uid],
@@ -510,14 +582,18 @@ export class CommerceService implements OrderingService {
       await tx.query('UPDATE previews SET used = 1 WHERE id = $1', [previewId]);
       await tx.query('DELETE FROM cart WHERE user_id = $1', [uid]);
       return {
-        outcome: 'placed',
+        outcome: 'placed' as const,
         order_id,
-        status: 'PLACED',
+        status: 'PLACED' as const,
         ...cart,
         restaurant_name: restaurant.name,
         eta_minutes: this.computeEta(cart, profile, restaurant),
       };
     });
+    if (result.outcome === 'placed') {
+      this.emitOrderChange({ type: 'placed', uid, orderId: result.order_id });
+    }
+    return result;
   }
 
   private async advanceApprovalStage(
@@ -571,6 +647,69 @@ export class CommerceService implements OrderingService {
     return this.recentOrdersWith(this.db, uid, limit);
   }
 
+  async orderPreferences(uid: string, restaurantQuery?: string): Promise<OrderPreferences> {
+    await this.init();
+    const [orders, userProfile] = await Promise.all([
+      this.recentOrdersWith(this.db, uid, PREFERENCE_HISTORY_LIMIT),
+      this.profileWith(this.db, uid),
+    ]);
+    return deriveOrderPreferences(orders, this.catalog, userProfile, restaurantQuery);
+  }
+
+  async orderUsual(uid: string, restaurantQuery?: string): Promise<UsualOrderPreview> {
+    await this.init();
+    return this.db.transaction(async tx => {
+      if ((await this.cartWith(tx, uid)).items.length) {
+        throw new HttpError(400, 'Your cart already has items. Empty it before ordering your usual.');
+      }
+      const orders = await this.recentOrdersWith(tx, uid, PREFERENCE_HISTORY_LIMIT);
+      const userProfile = await this.profileWith(tx, uid);
+      const prefs = deriveOrderPreferences(orders, this.catalog, userProfile, restaurantQuery);
+      const match = prefs.usual_orders[0];
+      if (!match) {
+        throw new HttpError(
+          404,
+          restaurantQuery
+            ? `You have no past orders matching "${restaurantQuery}".`
+            : 'You have no previous orders yet.',
+        );
+      }
+      if (!match.available_now) {
+        throw new HttpError(400, match.unavailable_reason ?? 'Your usual order is currently unavailable.');
+      }
+      for (const item of match.items) {
+        await this.setCartItemWith(tx, uid, item.dish_id, item.qty);
+      }
+      return { preview: await this.previewWith(tx, uid), restaurant_name: match.restaurant_name };
+    });
+  }
+
+  async orderSnapshot(uid: string, orderId: string): Promise<OrderSnapshot> {
+    await this.init();
+    const { rows } = await this.db.query<OrderRow>(
+      'SELECT id, cart, created, cancelled FROM orders WHERE id = $1 AND user_id = $2',
+      [orderId, uid],
+    );
+    const row = rows[0];
+    if (!row) throw new HttpError(404, 'Order not found');
+    const userProfile = await this.profileWith(this.db, uid);
+    return this.toOrderSnapshot(row, userProfile);
+  }
+
+  async activeOrders(uid: string): Promise<OrderSnapshot[]> {
+    await this.init();
+    const cutoff = Date.now() - this.orderStageStepMs * (ORDER_STATUSES.length - 1);
+    const { rows } = await this.db.query<OrderRow>(
+      'SELECT id, cart, created, cancelled FROM orders WHERE user_id = $1 AND cancelled = 0 AND created > $2 ORDER BY created DESC, seq DESC LIMIT 10',
+      [uid, cutoff],
+    );
+    if (!rows.length) return [];
+    const userProfile = await this.profileWith(this.db, uid);
+    return rows
+      .map(row => this.toOrderSnapshot(row, userProfile))
+      .filter(order => order.status !== 'DELIVERED' && order.status !== 'CANCELLED');
+  }
+
   async repeatLast(uid: string): Promise<Preview> {
     await this.init();
     return this.db.transaction(async tx => {
@@ -611,6 +750,7 @@ export class CommerceService implements OrderingService {
       throw new HttpError(400, 'Order is no longer eligible for cancellation');
     }
     await this.db.query('UPDATE orders SET cancelled = 1 WHERE id = $1 AND user_id = $2', [orderId, uid]);
+    this.emitOrderChange({ type: 'cancelled', uid, orderId });
     return { ...order, status: 'CANCELLED' };
   }
 }

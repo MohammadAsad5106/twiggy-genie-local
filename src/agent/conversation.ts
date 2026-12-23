@@ -165,7 +165,8 @@ export class Conversation {
         emit('tool_result', { name: 'preview_order', result: preview });
         const items = preview.items.map(item => `${item.qty} \u00d7 ${item.name}`).join(', ');
         const prompt = formatConfirmationPrompt(preview, false, 'brief');
-        emit('text', `I rebuilt your last order for review: ${items}. Total \u20b9${preview.total}. ${prompt}`);
+        const label = request.usualRestaurant ? `your usual from ${request.usualRestaurant}` : 'your last order';
+        emit('text', `I rebuilt ${label} for review: ${items}. Total \u20b9${preview.total}. ${prompt}`);
         return true;
       }
       if (request.cancelled) this.sessions.clearSession(uid);

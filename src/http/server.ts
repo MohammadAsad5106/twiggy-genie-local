@@ -18,6 +18,7 @@ import { isMainModule } from '../main-module.js';
 import { definitions, runTool } from '../tools.js';
 import { createSarvam, type Sarvam } from '../voice/sarvam.js';
 import { installVoice } from '../voice/voice.js';
+import { OrderStreamManager } from './order-stream.js';
 import {
   HttpError,
   isAllowedOrigin,
@@ -43,6 +44,7 @@ export type AppOptions = {
   databaseUrl?: string;
   db?: Database;
   catalog?: Catalog;
+  orderStageStepMs?: number;
   port?: number;
   localOnly?: boolean;
   allowedOrigins?: string[];
@@ -69,6 +71,7 @@ type AppContext = {
   sessions: SessionStore;
   conversations: Conversation;
   locks: OrderLockCoordinator;
+  orderStream: OrderStreamManager;
   resolveLlm: () => LlmConfig;
 };
 
@@ -265,6 +268,26 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
 
   api.get('/profile', wrap((_req, res) => res.json(currentUser(res).profile)));
 
+  api.get(
+    '/preferences',
+    wrap(async (req, res) => {
+      const uid = currentUser(res).id;
+      const restaurant = typeof req.query.restaurant === 'string' ? req.query.restaurant : undefined;
+      res.json(await ctx.service.orderPreferences(uid, restaurant));
+    }),
+  );
+
+  api.get(
+    '/orders/stream',
+    wrap(async (req, res) => {
+      const uid = currentUser(res).id;
+      const orderId = typeof req.query.order_id === 'string' && req.query.order_id.trim()
+        ? req.query.order_id.trim()
+        : undefined;
+      await ctx.orderStream.attach(req, res, uid, orderId);
+    }),
+  );
+
   api.put(
     '/profile',
     wrap(async (req, res) => {
@@ -426,9 +449,10 @@ export function createApp(options?: AppOptions): GenieApp {
   const server = createServer(app);
   const ownsDb = !opts.db;
   const db = opts.db ?? createDatabase(opts.databaseUrl ?? process.env.DATABASE_URL);
-  const service = new CommerceService(db, opts.catalog);
+  const service = new CommerceService(db, opts.catalog, opts.orderStageStepMs);
   const groups = new GroupOrders(service, db);
   const sessions = new SessionStore();
+  const orderStream = new OrderStreamManager(service);
   const resolveLlm = opts.llm ?? llmConfig;
   const agentRunner: AgentRunner =
     opts.runAgent ??
@@ -446,6 +470,7 @@ export function createApp(options?: AppOptions): GenieApp {
     sessions,
     conversations,
     locks: new OrderLockCoordinator(),
+    orderStream,
     resolveLlm,
   };
 
@@ -513,6 +538,7 @@ export function createApp(options?: AppOptions): GenieApp {
   };
 
   const close = async () => {
+    orderStream.close();
     sessions.close();
     for (const client of wss.clients) client.terminate();
     await new Promise<void>(resolve => wss.close(() => resolve()));

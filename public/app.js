@@ -1,4 +1,4 @@
-import { orderCard } from './order.js';
+import { orderCard, updateOrderCard } from './order.js';
 import { renderReply, speechText } from './reply.js';
 import { createVoice } from './voice.js';
 
@@ -21,6 +21,9 @@ let lastCartSignature = '';
 const groupToken = new URLSearchParams(location.hash.slice(1)).get('group');
 let groupJoinState = null;
 let groupJoinError = '';
+let orderStreamAbort = null;
+let orderStreamTimer = null;
+const seenOrderStatuses = new Set();
 
 function resetView(notice) {
   clearTimeout(idleTimer);
@@ -138,6 +141,8 @@ async function openWorkspace() {
   $('#auth').hidden = true;
   $('#workspace').hidden = false;
   $('#password').value = '';
+  void refreshPreferences();
+  connectOrderStream();
   if(groupToken){$('#group-open').hidden=false;await openGroup();}
 }
 
@@ -181,6 +186,7 @@ $('#auth-form').onsubmit = async event => {
 };
 
 $('#logout').onclick = () => {
+  disconnectOrderStream();
   voice.discard();
   voice.stopPlayback();
   sessionStorage.removeItem('twiggy-token');
@@ -211,6 +217,7 @@ $('#profile-form').onsubmit = async event => {
     }
     $('#profile-dialog').close();
     updateControls();
+    void refreshPreferences();
   } catch (error) {
     $('#profile-form .error').textContent = error.message;
   } finally {
@@ -370,8 +377,91 @@ $('#preview').onclick = () => cartAction(async () => showReview(await tool('prev
 function showOrder(order) {
   $('#welcome').hidden = true;
   review.replaceChildren();
+  if (order.order_id) seenOrderStatuses.add(`${order.order_id}:PLACED`);
   messages.append(orderCard(order));
   messages.scrollTop = messages.scrollHeight;
+  void refreshPreferences();
+}
+function addLiveOrderUpdate(event) {
+  $('#welcome').hidden = true;
+  const atEnd = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 64;
+  const element = node('div', undefined, 'message order-update' + (event.status === 'CANCELLED' ? ' is-cancelled' : event.status === 'DELIVERED' ? ' is-delivered' : ''));
+  element.setAttribute('role', 'status');
+  const label = node('span', 'Live order update', 'order-update-label');
+  const text = node('span', event.message);
+  element.append(label, text);
+  messages.append(element);
+  if (atEnd) messages.scrollTop = messages.scrollHeight;
+}
+function handleOrderStatusEvent(event) {
+  if (!event || !event.order_id || !event.status) return;
+  const card = messages.querySelector(`.order-card[data-order-id="${CSS.escape(event.order_id)}"]`);
+  if (card) updateOrderCard(card, event);
+  const key = `${event.order_id}:${event.status}`;
+  if (seenOrderStatuses.has(key)) return;
+  seenOrderStatuses.add(key);
+  if (event.status === 'PLACED' && card) return;
+  if (event.initial && card) return;
+  addLiveOrderUpdate(event);
+}
+function disconnectOrderStream() {
+  clearTimeout(orderStreamTimer);
+  orderStreamTimer = null;
+  orderStreamAbort?.abort();
+  orderStreamAbort = null;
+}
+function connectOrderStream(backoffMs = 2000) {
+  disconnectOrderStream();
+  if (!token) return;
+  const controller = new AbortController();
+  orderStreamAbort = controller;
+  (async () => {
+    try {
+      const res = await fetch('/api/orders/stream', {
+        headers: { Authorization: 'Bearer ' + token },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (res.status === 401) return;
+        throw new Error(`Order stream failed (${res.status})`);
+      }
+      backoffMs = 2000;
+      for await (const { type, value } of streamEvents(res)) {
+        if (type === 'order_status') handleOrderStatusEvent(value);
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+    }
+    if (!controller.signal.aborted && token) {
+      orderStreamTimer = setTimeout(() => connectOrderStream(Math.min(backoffMs * 2, 10000)), backoffMs);
+    }
+  })();
+}
+async function refreshPreferences() {
+  if (!token) return;
+  try {
+    const prefs = await api('/api/preferences');
+    const existing = $('#usual-prompt');
+    const usual = prefs.usual_orders?.find(entry => entry.available_now);
+    if (!usual) {
+      existing?.remove();
+      return;
+    }
+    const prompts = $('#welcome .prompts');
+    if (!prompts) return;
+    const button = existing || document.createElement('button');
+    button.id = 'usual-prompt';
+    button.type = 'button';
+    button.textContent = usual.suggestion_prompt;
+    button.onclick = () => {
+      voice.discard();
+      input.value = `Order my usual from ${usual.restaurant_name}`;
+      input.focus();
+    };
+    if (!existing) prompts.prepend(button);
+  } catch {
+    // Non-critical welcome enhancement; ignore transient fetch failures.
+  }
 }
 function addMessage(text, cls) {
   $('#welcome').hidden = true;
@@ -388,6 +478,7 @@ for (const button of document.querySelectorAll('[data-prompt]')) {
   };
 }
 const activity = {
+  get_usual_orders:'Checking your usual orders\u2026',
   get_current_order:'Checking your order…',
   suggest_by_weather:'Checking the weather…', suggest_by_time:'Finding ideas for right now…', search_restaurants:'Finding restaurants…', get_menu:'Checking the menu…',
   view_cart:'Checking your cart…', add_to_cart:'Updating your cart…',
@@ -396,6 +487,7 @@ const activity = {
 };
 const completed = {
   get_current_order:'Checked your order',
+  get_usual_orders:'Checked your usual orders',
   suggest_by_weather:'Checked the weather', suggest_by_time:'Found ideas for right now', search_restaurants:'Checked nearby restaurants', get_menu:'Checked the menu',
   view_cart:'Checked your cart', add_to_cart:'Cart updated',
   preview_order:'Order preview prepared', place_order:'Checkout processed',

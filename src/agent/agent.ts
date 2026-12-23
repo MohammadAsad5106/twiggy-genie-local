@@ -50,6 +50,7 @@ const MAX_OUTPUT_TOKENS = 4_096;
 const ALLOWED_AGENT_TOOLS = new Set<ToolName>([
   'suggest_by_time',
   'suggest_by_weather',
+  'get_usual_orders',
   'search_restaurants',
   'get_menu',
   'add_to_cart',
@@ -99,6 +100,7 @@ const SYSTEM_PROMPT = [
   'Never reconstruct an old order from chat or assume the customer wants the same food.',
   'For an unspecified order ask what they want or suggest fresh options. Use view_cart for current cart contents.',
   'For suggestions based on the time of day, call suggest_by_time; for weather call suggest_by_weather.',
+  'When the customer asks for their usual, what they normally order, or personalized picks, or mentions a restaurant they may have ordered from before, call get_usual_orders (passing restaurant_name if they named one). If an eligible usual exists, offer it clearly (e.g. "Would you like your usual from <restaurant>?") and ask before adding; never add a usual without confirmation or if available_now is false.',
   'Use the returned local_time and period if you mention the time of day. Late night is not evening; do not infer the time from weather or dish names.',
   'Use only returned facts; if weather is unavailable, say so rather than guessing.',
   'When the customer asks to order, call preview_order. The application will show the review and ask for a separate confirmation.',

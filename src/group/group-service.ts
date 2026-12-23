@@ -1,6 +1,7 @@
 import type { Approval, Catalog, MenuResult, Profile, SearchQuery, SearchResult } from '../catalog.js';
-import type { Cart, CommerceService, OrderingService, PlaceResult, Preview, TrackedOrder } from '../commerce.js';
+import type { Cart, CommerceService, OrderingService, PlaceResult, Preview, TrackedOrder, UsualOrderPreview } from '../commerce.js';
 import { HttpError } from '../http/errors.js';
+import type { OrderPreferences } from '../preferences.js';
 import type { GroupOrders } from './group.js';
 
 const HOST_ONLY_MESSAGE = 'Only the host can review or place the shared order.';
@@ -78,6 +79,14 @@ export class ParticipantOrderingService implements OrderingService {
   }
 
   repeatLast(_uid: string): Promise<Preview> {
+    return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
+  }
+
+  orderPreferences(uid: string, restaurantQuery?: string): Promise<OrderPreferences> {
+    return this.service.orderPreferences(uid, restaurantQuery);
+  }
+
+  orderUsual(_uid: string, _restaurantQuery?: string): Promise<UsualOrderPreview> {
     return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
   }
 

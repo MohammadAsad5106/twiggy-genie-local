@@ -1,11 +1,13 @@
 import type { OrderingService, Preview, TrackedOrder } from '../commerce.js';
 
 export type OrderCommandResult =
-  | { preview: Preview; reply?: undefined; cancelled?: undefined }
-  | { reply: string; cancelled?: boolean; preview?: undefined };
+  | { preview: Preview; usualRestaurant?: string; reply?: undefined; cancelled?: undefined }
+  | { reply: string; cancelled?: boolean; preview?: undefined; usualRestaurant?: undefined };
 
 const REPEAT_PATTERN =
   /^(?:(?:repeat|re-?order|order) (?:my |the )?(?:last|previous) (?:order|meal)(?: again)?|re-?order|same as (?:last time|my last order)|(?:my )?(?:last|pichla) order (?:repeat kar do|phir se)|\u092a\u093f\u091b\u0932\u093e \u0911\u0930\u094d\u0921\u0930 \u0926\u094b\u0939\u0930\u093e\u0913)$/u;
+const USUAL_ORDER_PATTERN =
+  /^(?:(?:order|get|give me|bring me|repeat|re-?order) )?(?:my |the )?usual(?: order| meal)?(?: from (.+))?$/u;
 const LIST_PATTERN =
   /^(?:show |list |see |view )?(?:me )?(?:my )?(?:order history|past orders|previous orders|recent orders|orders)$/;
 const LAST_PATTERN =
@@ -53,6 +55,13 @@ export async function tryHandleOrderCommand(
   const text = normalizeCommandText(message);
   if (REPEAT_PATTERN.test(text)) {
     return { preview: await service.repeatLast(uid) };
+  }
+
+  const usualMatch = USUAL_ORDER_PATTERN.exec(text);
+  if (usualMatch) {
+    const restaurantQuery = usualMatch[1]?.trim() || undefined;
+    const { preview, restaurant_name } = await service.orderUsual(uid, restaurantQuery);
+    return { preview, usualRestaurant: restaurant_name };
   }
 
   const isList = LIST_PATTERN.test(text);
