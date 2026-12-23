@@ -3,8 +3,8 @@
 A full-stack TypeScript food-ordering application combining a streaming conversational agent (compatible with ChatGPT, Gemini, and other OpenAI-compatible agent endpoints), an authenticated REST + MCP commerce backend, voice ordering, shared group carts, preference memory (G2), and live SSE order tracking (G3).
 
 - **Live app:** https://twiggy-genie-local.onrender.com/
-- **API base URL:** https://twiggy-genie-local.onrender.com//api
-- **MCP endpoint:** https://twiggy-genie-local.onrender.com//mcp (Streamable HTTP, `Authorization: Bearer <token>`)
+- **API base URL:** https://twiggy-genie-local.onrender.com/api
+- **MCP endpoint:** https://twiggy-genie-local.onrender.com/mcp (Streamable HTTP, `Authorization: Bearer <token>`)
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system design, data model, and guardrail boundaries.
 
