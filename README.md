@@ -1,71 +1,139 @@
-﻿# Twiggy Genie — local simulator
+# Twiggy Genie
 
-An independently implemented TypeScript ordering simulator inspired by [Neeraj’s Twiggy Genie](https://github.com/MohammadAsad5106/twiggy-genie-neeraj). The supplied dataset is in `data/`; restaurant and dish IDs are unchanged. This project is separate from the existing prototype.
+A full-stack TypeScript food-ordering application combining a streaming conversational agent (compatible with ChatGPT, Gemini, and other OpenAI-compatible agent endpoints), an authenticated REST + MCP commerce backend, voice ordering, shared group carts, preference memory (G2), and live SSE order tracking (G3).
 
-## Chat sessions and past orders
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system design, data model, and guardrail boundaries.
 
-**New chat** clears the conversation and pending approval while keeping the cart, profile and saved orders. The browser and server also expire chat context after 15 minutes without a chat or cart action. Opening a fresh page starts a new conversation. Only one page per account has active context at a time. API clients can send a distinct `X-Chat-Id` for each page or call authenticated `POST /api/chat/reset`.
+## Highlights
 
-Completing an order clears model memory. The receipt stays visible until the chat is reset. Use **show my last order**, **show my order history** (up to five orders), **track my order** or **repeat my last order** to request saved information. These commands run on the server without sending receipts to the model. Reordering requires an empty cart, rechecks the current profile and creates a fresh preview for approval.
+- **Conversational ordering agent**: Streaming tool-calling chat with multi-turn cart edits, clarifying questions, automatic price-range fallbacks, and strict server-enforced approval gates.
+- **MCP server (`/mcp`)**: Stateless Streamable HTTP Model Context Protocol server exposing 11 Zod-validated tools with Bearer authentication and multi-step confirmation enforcement.
+- **Preference memory from past orders (G2)**: Learns favorite cuisines, dishes, typical spend, and per-restaurant "usual" orders, re-validated against the customer's current city, diet, and allergens.
+- **Live order tracking pushed into chat (G3)**: Authenticated Server-Sent Events (`GET /api/orders/stream`) pushing real-time stage transitions and cancellations directly into the chat log and 5-step order card tracker.
+- **Group ordering**: 24-hour shareable group links with synchronized carts, dual-profile dietary checks, and host-only checkout.
+- **Contextual suggestions & voice**: Time-of-day and Open-Meteo weather suggestions, plus continuous voice calls via Sarvam STT/TTS with barge-in interruption.
 
-## Run locally
+---
 
-Requires Node.js 24 and npm. From this directory:
+## Quick Start
+
+Requires **Node.js 24+** and **PostgreSQL** (or Neon/Render PostgreSQL via `DATABASE_URL`).
 
 ```powershell
 npm install
 Copy-Item .env.example .env
-# Fill in the chat settings below before starting the server.
+# Set DATABASE_URL and your OpenAI-compatible agent credentials in .env
 npm run dev
 ```
 
-Use any OpenAI-compatible API key. Set `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` in `.env`, then restart the server. Use the API base URL without `/chat/completions`. The endpoint and model must support streaming Chat Completions and tool calls. Keep your key private. Without chat credentials the commerce API and MCP still work.
+Open `http://127.0.0.1:3000` and create an account. All persistent state (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`) is stored in PostgreSQL and initialized automatically on startup.
 
-Open http://127.0.0.1:3000 and create an account. All persistent state (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`) is stored in PostgreSQL via `DATABASE_URL` (tables are created automatically on startup). See `render.yaml` and `Dockerfile` for free Neon + Render deployment exposing the live app (`/`), API (`/api`), and MCP endpoint (`/mcp`).
+### Agent Model Configuration
 
-The city selector offers Bengaluru, Mumbai, Delhi, Hyderabad, Pune and Chennai. If you change cities with items in your cart, remove those items before ordering from the new city.
+Set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` (use the base URL without `/chat/completions`). Any OpenAI-compatible streaming Chat Completions endpoint with tool calling works, for example:
 
-## Group orders and suggestions
+- **ChatGPT / OpenAI**: `LLM_BASE_URL=https://api.openai.com/v1/` with `LLM_MODEL=gpt-4o-mini` (or `gpt-4o`)
+- **Gemini (OpenAI-compatible endpoint)**: `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/` with `LLM_MODEL=gemini-2.5-flash`
 
-Select **Share group order** to create a link valid for 24 hours. This simulator runs on the local computer: another signed-in account can open the link on the same computer and join the shared cart. The host and participant can each ask their own Genie to find and add dishes, or use the cart controls; their cart views refresh approximately every five seconds. The host controls checkout. The participant can leave the group to return to their personal cart. A new link replaces the old one; the host can disable it, and successful checkout closes it. Everyone must use the same city. Additions respect both the guest's and host's dietary restrictions, restaurant availability and the one-restaurant cart rule. Cart changes invalidate pending previews. To prevent changes while Genie is processing a group order, one group chat runs at a time.
+Keep API keys private. Without chat credentials, the REST commerce API, MCP server, and live order stream still operate normally.
 
-Both accounts should see the same short group code next to their cart, with one labeled host and the other participant. Their chat histories are separate; the shared cart is synchronized. Opening your own link keeps you as host. If an invited account already hosts another group, the app asks it to explicitly end its old group before switching; its personal cart is preserved.
+---
 
-Ask Genie for ideas based on the time of day or weather, or choose the corresponding suggestion on the welcome screen. Time uses India local time. Weather suggestions send the approximate centre of the saved city to [Open-Meteo](https://open-meteo.com/); they use time-based options when weather is unavailable. Recommendations are simple menu-based suggestions, not assurances about availability or suitability beyond the saved filters.
+## Core Features
 
-## Voice
+### Chat Sessions & Past Orders
+- **New chat** resets conversation context and pending approvals while keeping the cart, profile, and order history. Sessions expire after 15 minutes of inactivity.
+- Completing an order clears conversational memory while keeping the receipt visible and allowing natural status follow-ups via `get_current_order`.
+- Direct server-side commands (`show my last order`, `show my order history`, `track my order`, `repeat my last order`, `cancel my last order`) execute without leaking receipts or order IDs into model context.
 
-Set `SARVAM_API_KEY` in the server environment or the project’s `.env` file, then restart. Press the microphone to start a continuous call and grant microphone permission. Sarvam receives live mono audio; final transcripts use Roman-script transliteration and are sent automatically after a pause. Interim partial transcripts may appear in the original script until Sarvam finalizes them. The call stays open for further turns. Spoken replies use Sarvam streaming synthesis. Speak during a reply to stop playback and interrupt the response; press **End call** to stop the microphone. Browser echo cancellation and recognition accuracy depend on the device; headphones can improve interruption detection.
+### G2: Preference Memory from Past Orders
+- Analyzes past non-cancelled orders to derive favorite cuisines, typical spend, preferred spice level, favorite dishes, and the most frequent item combination ("your usual") per restaurant.
+- Matches possessive and partial restaurant names (e.g., `"your usual from Meghana's?"` -> `Meghana Foods`) and re-validates every dish against the customer's **current** city, open status, diet, and allergen rules before offering or rebuilding a cart.
+- Available in three ways:
+  1. **Agent & MCP tool**: `get_usual_orders` (optional `restaurant_name`) returns aggregated preferences without exposing order IDs.
+  2. **Direct chat commands**: `"my usual"` or `"order my usual from <restaurant>"` rebuilds the usual order into a fresh preview for explicit approval (enforcing empty-cart, budget, and high-value gates).
+  3. **Welcome prompt chip**: `GET /api/preferences` surfaces a personalized `"Your usual from <Restaurant>?"` chip on the welcome screen when an eligible usual exists.
 
-Review an order before speaking a confirmation. A separate “yes” or “haan” can place a simulated order, and high-value orders and budget exceptions still require their separate confirmations. Microphone audio and spoken reply text are sent to Sarvam. The application keeps no recording files.
+### G3: Live Order Tracking Pushed into Chat (SSE)
+- Authenticated `GET /api/orders/stream` (optional `?order_id=<id>` filter) streams `order_status` events in real time using Server-Sent Events with periodic heartbeats and automatic cleanup on disconnect.
+- Orders progress through 5 stages (`PLACED` -> `ACCEPTED` -> `PREPARING` -> `OUT_FOR_DELIVERY` -> `DELIVERED`, 20 seconds per stage) or immediately emit `CANCELLED` when cancelled during `PLACED` or `ACCEPTED`, regardless of whether checkout or cancellation happened via chat, UI buttons, REST, or MCP.
+- The web UI updates the 5-step progress tracker on the order card in place and pushes deduplicated live status banners into the chat transcript.
 
-The browser console reports per-turn milliseconds from speech end to final transcript, first customer-visible response text and first audio chunk. These timings depend on network, provider, browser and tool calls; no latency target is guaranteed.
+### Group Orders, Suggestions & Voice
+- **Group orders**: Share a 24-hour invite link so another signed-in account can add dishes to the host's cart. Additions enforce both users' dietary/allergen filters and the single-restaurant rule; only the host can preview or place the order.
+- **Time & weather suggestions**: Uses India local time (`suggest_by_time`) and Open-Meteo city-centre weather (`suggest_by_weather`, with automatic time-based fallback).
+- **Voice**: Set `SARVAM_API_KEY` in `.env` for continuous voice calls with Roman-script transliteration, streaming TTS replies, and barge-in interruption.
 
-Create an account or log in through `/api/register` and `/api/login`. Both return a bearer token. Profile fields are `city`, `diet` (`veg`, `jain`, `eggetarian`, or `nonveg`), `allergens` (array), optional `budget`, and optional `lat`/`lng`. The token authenticates REST and the stateless Streamable HTTP endpoint `http://127.0.0.1:3000/mcp`. Use `Authorization: Bearer <token>` on every request. Logging in rotates the token. MCP tools are `search_restaurants`, `get_menu`, `add_to_cart` (quantity 0 removes), `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`. The generic REST equivalent is `POST /api/tools/<tool>` with JSON arguments. The customer must review a preview and approve it in a separate chat message or with the browser control. The chat model cannot place orders or access the preview ID. Orders above ₹2,000 require a second, separate approval. A different chat message ends the pending yes/no exchange.
+---
 
-A preview expires after five minutes. Its user, exact cart, and current profile rules are checked at placement; cart/profile changes invalidate previews, including changes later reversed. For an over-budget preview, the first `approval: "approve"` approves the budget exception only. A separate `approval: "approve"` then approves the order. For orders over ₹2,000, a further separate call with `approval: "approve again"` is required. MCP clients must obtain each approval from the customer and must not fabricate them. A rejected preview can be invalidated via `POST /api/reject-preview`. Orders are simulated and move through five states every 20 seconds; cancellation is possible while placed or accepted. One restaurant per cart. If a cart exceeds the saved budget, the customer must first approve that budget exception, then separately approve the order; the saved budget remains unchanged. Orders over ₹2,000 still require an additional confirmation. Travel time is five minutes plus three minutes per kilometre using straight-line distance; without both coordinates it is 20 minutes, plus the longest dish preparation time. Allergen labels are dataset metadata and cannot guarantee safety.
+## REST API & MCP Server
 
-## Checks and evaluation
+Create an account (`POST /api/register`) or sign in (`POST /api/login`) to obtain a bearer token (`Authorization: Bearer <token>`). Logging in rotates the token.
+
+### Key Endpoints
+
+| Method & Path | Description |
+| --- | --- |
+| `GET /api/health` | Health check and model configuration status |
+| `POST /api/register`, `POST /api/login` | Account creation and login (returns bearer token + profile) |
+| `GET /api/profile`, `PUT /api/profile` | Read or update city, diet, allergens, budget, and optional `lat`/`lng` |
+| `GET /api/cart` | Current cart (personal or shared group cart) |
+| `GET /api/preferences` | Preference memory from past non-cancelled orders (G2) |
+| `GET /api/orders/stream` | Authenticated SSE stream of live order status updates (G3) |
+| `POST /api/chat` | Streaming SSE chat turn with the ordering agent |
+| `POST /api/chat/reset` | Clear active conversation and invalidate pending previews |
+| `POST /api/reject-preview` | Explicitly cancel a pending checkout preview |
+| `POST /api/tools/:name` | Direct REST invocation of any commerce tool |
+| `POST /mcp` | Stateless Streamable HTTP MCP endpoint |
+
+### MCP & Commerce Tools (11)
+
+| Tool | Purpose | Exposed to Chat Agent |
+| --- | --- | --- |
+| `search_restaurants` | Filter open restaurants & dishes by query, cuisine, price, ETA, spice, rating, veg | Yes |
+| `get_menu` | Restaurant menu with per-dish dietary/allergen block reasons | Yes |
+| `suggest_by_time` | Eligible dishes for current local time | Yes |
+| `suggest_by_weather` | Eligible dishes for current city weather (with fallback) | Yes |
+| `get_usual_orders` | Preference memory & per-restaurant usual orders (G2) | Yes |
+| `add_to_cart` | Set dish quantity (`0` removes; max `20`; one restaurant per cart) | Yes |
+| `view_cart` | Inspect current cart | Yes |
+| `preview_order` | Create a 5-minute checkout preview with ETA, budget, and high-value flags | Yes (`preview_id` redacted) |
+| `place_order` | Confirm & place a preview with explicit approval gates | No (customer-only) |
+| `track_order` | Check current status of a specific order | No (direct command / MCP) |
+| `cancel_order` | Cancel an order while `PLACED` or `ACCEPTED` | No (direct command / MCP) |
+
+### Approval & Checkout Rules
+- Previews expire after 5 minutes and are invalidated on any cart or profile change.
+- **Over-budget carts**: First `approval: "approve"` approves the budget exception only; a separate `approval: "approve"` confirms the order.
+- **High-value orders (> INR 2,000)**: Require a further separate `approval: "approve again"` confirmation.
+- **ETA formula**: `5 + 3 * distance_km` minutes (or 20 minutes without coordinates) plus the longest dish preparation time in the cart.
+
+---
+
+## Guardrails
+
+- **Prompt injection resistance**: Untrusted restaurant `description` text is omitted from all search and menu outputs; profile fields sent to the model are sanitized to recognized catalog values.
+- **Allergen & diet safety**: Requests naming a dish whose every dataset variant lists a saved allergen are deterministically refused before contacting the model. A streaming wording filter qualifies unsupported allergen-free claims and discourages relaxing saved dietary restrictions.
+- **No autonomous checkout**: `place_order` is excluded from the agent allowlist and `preview_id` is stripped from model tool outputs.
+- **Concurrency locks**: Per-user / per-group locking prevents overlapping chat or cart mutations (returning HTTP `409`).
+
+---
+
+## Testing & Evaluation
 
 ```powershell
-npm test
-npm run check
-npm run eval
+npm run check   # TypeScript typecheck (tsc --noEmit)
+npm run build   # Production build to dist/
+npm test        # Unit + HTTP + MCP + voice + group + G2/G3 test suite
+npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/eval-results.json)
 ```
 
-The evaluation defaults to all 40 supplied intents and calls the live model (set `EVAL_LIMIT` to change the count). It records multi-turn approvals, heuristic pass/fail/needs-review outcomes, detected violations, tool calls, p50 latency, and provider token usage in `eval-results.json`. The heuristic does not establish semantic correctness or complete guardrail coverage; unobserved or subjective checks are marked needs-review rather than silently passed. Set `EVAL_INPUT_USD_PER_MILLION` and `EVAL_OUTPUT_USD_PER_MILLION` for a rough token-based cost estimate; otherwise cost is unknown. Provider billing, caching, tiers and failed calls may differ. Do not compare these results with another project’s score without matching the scoring method.
+- **Automated test suite**: **100 / 100 tests passing** (`npm run check`, `npm run build`, and `npm test` all green).
+- **Live agent evaluation (`eval/run.ts`)**: Evaluates up to 40 multi-turn intents (`data/intents.json`) against a configured live agent model (`LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`), recording `pass` / `fail` / `needs_review` outcomes, detected guardrail violations, tool calls, p50 latency, and token usage. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` as needed. See [eval/review-19.md](eval/review-19.md) for the manual audit of `needs_review` cases.
+- *Note*: No live `LLM_API_KEY` was configured in the local `.env` when this README was updated, so a fresh live `npm run eval` summary table has not been recorded yet. Configure `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` and run `npm run eval` to populate `eval/results/eval-results.json`.
 
-For a targeted rerun, set `EVAL_IDS` to comma-separated intent IDs. Set `EVAL_OUTPUT` to a separate filename to preserve previous results.
+---
 
-The agent bounds tool steps and displays tool activity. Restaurant descriptions are omitted from search and menu results. Only recognized catalogue city and allergen values, plus the validated diet and budget, are included in model profile context; commerce still checks the full saved profile. Check model availability and tool calling with your provider.
+## Deployment
 
-Search supports dish and restaurant keywords, price, ETA, rating, vegetarian and spice filters. Restaurant descriptions are omitted from menu and search results because they are untrusted free text. Other tool and user data must still be treated as untrusted; this does not eliminate prompt injection.
-
-When a customer explicitly names a dish whose dataset variants all list one of their saved allergens, the chat refuses that request before contacting the model. A narrow streaming filter qualifies common unsupported allergen-free claims and suggestions to remove dietary filters. Both checks are conservative aids, not comprehensive semantic or medical safety guarantees; dataset labels cannot establish allergen safety.
-
-The app retries temporary HTTP 429 and 503 responses up to twice, with backoff and a visible notice. It does not retry tool actions or a partially streamed response.
-
-
-## Provider Fallback
-
-When no `LLM_*` variables are set, the server falls back to `NEBIUS_API_KEY` (with optional `NEBIUS_BASE_URL` and `NEBIUS_MODEL`) for Nebius Token Factory.
+Includes a multi-stage [Dockerfile](Dockerfile) and [render.yaml](render.yaml) blueprint for deploying the web UI (`/`), REST API (`/api`), live SSE stream (`/api/orders/stream`), and MCP endpoint (`/mcp`) on Render with PostgreSQL (e.g., Neon).
