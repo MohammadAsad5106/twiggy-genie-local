@@ -1,0 +1,77 @@
+import type { OrderingService, Preview, TrackedOrder } from '../commerce.js';
+
+export type OrderCommandResult =
+  | { preview: Preview; reply?: undefined; cancelled?: undefined }
+  | { reply: string; cancelled?: boolean; preview?: undefined };
+
+const REPEAT_PATTERN =
+  /^(?:(?:repeat|re-?order|order) (?:my |the )?(?:last|previous) (?:order|meal)(?: again)?|re-?order|same as (?:last time|my last order)|(?:my )?(?:last|pichla) order (?:repeat kar do|phir se)|\u092a\u093f\u091b\u0932\u093e \u0911\u0930\u094d\u0921\u0930 \u0926\u094b\u0939\u0930\u093e\u0913)$/u;
+const LIST_PATTERN =
+  /^(?:show |list |see |view )?(?:me )?(?:my )?(?:order history|past orders|previous orders|recent orders|orders)$/;
+const LAST_PATTERN =
+  /^(?:(?:show |see |view |get )?(?:me )?(?:my |the )?(?:last|previous) (?:order|meal)|what (?:did i order last(?: time)?|was my (?:last|previous) order)|mera pichla order dikhao)$/;
+const STATUS_PATTERN =
+  /^(?:(?:track|check|where is|where's|status of|show me the status of|what is the status of|what's the status of) (?:my |the )?(?:last |current |latest )?order(?: status)?|(?:my )?order status|mera order (?:kahan|kaha) hai|\u092e\u0947\u0930\u093e \u0911\u0930\u094d\u0921\u0930 \u0915\u0939\u093e\u0901 \u0939\u0948)(?: #?([a-f0-9]{48}))?$/u;
+const CANCEL_PATTERN = /^cancel (?:my |the )?(?:last |current |latest )?order(?: #?([a-f0-9]{48}))?$/;
+
+const RECENT_HISTORY_LIMIT = 5;
+
+function normalizeCommandText(message: string): string {
+  return message
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?\u0964]+$/u, '')
+    .trim()
+    .replace(/^(?:(?:can|could|would) (?:you|i) )?(?:please )?/, '')
+    .replace(/,? please$/, '');
+}
+
+function formatOrderReceipts(orders: readonly TrackedOrder[]): string {
+  if (!orders.length) return 'You have no previous orders.';
+  const lines = orders.map(({ cart, status }) => {
+    const items = cart.items.map(item => `${item.qty} \u00d7 ${item.name}`).join(', ');
+    return `- ${items} \u00b7 \u20b9${cart.total} \u00b7 ${status.replaceAll('_', ' ').toLowerCase()}`;
+  });
+  return `Your recent orders\n${lines.join('\n')}`;
+}
+
+function resolveTargetOrderId(
+  service: OrderingService,
+  uid: string,
+  explicitId: string | undefined,
+): string | undefined {
+  return explicitId ?? service.recentOrders(uid)[0]?.order_id;
+}
+
+// Handle explicit history requests outside the model. Neither the receipt nor
+// its identifiers become part of the model's next turn.
+export function tryHandleOrderCommand(
+  service: OrderingService,
+  uid: string,
+  message: string,
+): OrderCommandResult | undefined {
+  const text = normalizeCommandText(message);
+  if (REPEAT_PATTERN.test(text)) {
+    return { preview: service.repeatLast(uid) };
+  }
+
+  const isList = LIST_PATTERN.test(text);
+  if (isList || LAST_PATTERN.test(text)) {
+    const orders = service.recentOrders(uid, isList ? RECENT_HISTORY_LIMIT : 1);
+    return { reply: formatOrderReceipts(orders) };
+  }
+
+  const statusMatch = STATUS_PATTERN.exec(text);
+  const cancelMatch = CANCEL_PATTERN.exec(text);
+  if (!statusMatch && !cancelMatch) return undefined;
+
+  const orderId = resolveTargetOrderId(service, uid, statusMatch?.[1] ?? cancelMatch?.[1]);
+  if (!orderId) return { reply: 'You have no previous orders.' };
+
+  if (cancelMatch) {
+    service.cancel(uid, orderId);
+    return { reply: 'Your simulated order has been cancelled.', cancelled: true };
+  }
+  const tracked = service.track(uid, orderId);
+  return { reply: `Order status: ${tracked.status.replaceAll('_', ' ').toLowerCase()}.` };
+}

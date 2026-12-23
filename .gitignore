@@ -1,0 +1,10 @@
+node_modules/
+*.sqlite*
+.env
+eval-results.json
+eval-followup.json
+eval-reviewed.json
+eval-diet-followup.json
+eval-grounding-followup.json
+eval/results/
+.desloppify/
