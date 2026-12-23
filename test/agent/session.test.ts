@@ -271,3 +271,52 @@ test('natural status follow-up can retrieve the order placed in this conversatio
     await service.close();
   }
 });
+
+test('agent can cancel the current conversation order via cancel_current_order', async t => {
+  const { service, sessions, uid, emit, events } = await setup();
+
+  let calls = 0;
+  let capturedStatus: string | undefined;
+  t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { messages: Array<{ content: string }> };
+    calls++;
+    if (calls === 2) {
+      const toolPayload = JSON.parse(body.messages.at(-1)?.content ?? '{}') as {
+        result: { status: string };
+      };
+      capturedStatus = toolPayload.result.status;
+    }
+    const delta =
+      calls === 1
+        ? { tool_calls: [{ index: 0, id: 'cancel_1', function: { name: 'cancel_current_order', arguments: '{}' } }] }
+        : { content: 'Your order has been cancelled.' };
+    return Promise.resolve(
+      new Response(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: calls === 1 ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`,
+      ),
+    );
+  });
+
+  try {
+    sessions.touchSession(uid, 'page');
+    await service.setCartItem(uid, 'D0001', 1);
+    const preview = await service.preview(uid);
+    const order = await service.place(uid, preview.preview_id, 'approve');
+    assert.equal(order.outcome, 'placed');
+    if (order.outcome !== 'placed') return;
+
+    const conversation = new Conversation(
+      (svc, userId, msg, emitEv, opts) => chat(svc, userId, msg, emitEv, { ...opts, config: TEST_LLM_CONFIG }),
+      sessions,
+    );
+    conversation.syncPendingAfterPlace(uid, preview.preview_id, order);
+
+    await conversation.turn(service, uid, 'cancel it', emit);
+    assert.equal(capturedStatus, 'CANCELLED');
+    assert.equal((await service.track(uid, order.order_id)).status, 'CANCELLED');
+    assert.ok(events.some(event => event.type === 'text' && /cancelled/i.test(String(event.value))));
+  } finally {
+    sessions.close();
+    await service.close();
+  }
+});

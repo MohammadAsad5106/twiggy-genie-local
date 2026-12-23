@@ -478,6 +478,7 @@ for (const button of document.querySelectorAll('[data-prompt]')) {
   };
 }
 const activity = {
+  cancel_current_order:'Cancelling your order\u2026',
   get_usual_orders:'Checking your usual orders\u2026',
   get_current_order:'Checking your order…',
   suggest_by_weather:'Checking the weather…', suggest_by_time:'Finding ideas for right now…', search_restaurants:'Finding restaurants…', get_menu:'Checking the menu…',
@@ -486,6 +487,7 @@ const activity = {
   track_order:'Checking delivery status…', cancel_order:'Cancelling your order…'
 };
 const completed = {
+  cancel_current_order:'Order cancelled',
   get_current_order:'Checked your order',
   get_usual_orders:'Checked your usual orders',
   suggest_by_weather:'Checked the weather', suggest_by_time:'Found ideas for right now', search_restaurants:'Checked nearby restaurants', get_menu:'Checked the menu',

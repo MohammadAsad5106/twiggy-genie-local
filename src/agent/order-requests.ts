@@ -14,8 +14,7 @@ const LAST_PATTERN =
   /^(?:(?:show |see |view |get )?(?:me )?(?:my |the )?(?:last|previous) (?:order|meal)|what (?:did i order last(?: time)?|was my (?:last|previous) order)|mera pichla order dikhao)$/;
 const STATUS_PATTERN =
   /^(?:(?:track|check|where is|where's|status of|show me the status of|what is the status of|what's the status of) (?:my |the )?(?:last |current |latest )?order(?: status)?|(?:my )?order status|mera order (?:kahan|kaha) hai|\u092e\u0947\u0930\u093e \u0911\u0930\u094d\u0921\u0930 \u0915\u0939\u093e\u0901 \u0939\u0948)(?: #?([a-f0-9]{48}))?$/u;
-const CANCEL_PATTERN =
-  /^(?:cancel(?: (?:it|this|that|(?:my |the |this |that )?(?:last |current |latest )?order(?: #?([a-f0-9]{48}))?))|(?:mera )?order cancel kar do)$/u;
+const CANCEL_PATTERN = /^cancel (?:my |the )?(?:last |current |latest )?order(?: #?([a-f0-9]{48}))?$/;
 
 const RECENT_HISTORY_LIMIT = 5;
 

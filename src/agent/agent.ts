@@ -95,6 +95,7 @@ const SYSTEM_PROMPT = [
   'Do not invent results. Only suggest a dish, restaurant, or cuisine if a tool result supports it; otherwise ask an open question without examples.',
   'Copy dish and restaurant names, prices and quantities exactly from tool results.',
   'For follow-up questions about the order placed in this conversation, including its status or items, call get_current_order and report the returned facts.',
+  'When the customer explicitly asks to cancel their current order (e.g. "cancel it"), call cancel_current_order and report the result.',
   'If no current order is available, ask which order they mean.',
   'If asked about an earlier order that you cannot access, suggest "show my last order", "repeat my last order" or "track my order".',
   'Never reconstruct an old order from chat or assume the customer wants the same food.',
@@ -132,6 +133,15 @@ const TOOL_DEFINITIONS: OpenAiToolDefinition[] = [
       name: 'get_current_order',
       description:
         'Get the live status and items of the order placed in this conversation. Use for follow-up questions such as its status or contents.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'cancel_current_order',
+      description:
+        'Cancel the current active order placed in this conversation when the customer explicitly asks to cancel it. Only eligible while PLACED or ACCEPTED.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
@@ -228,6 +238,24 @@ async function dispatchAgentTool(ctx: TurnContext, name: string, args: Record<st
       );
     }
     return { result: await ctx.service.track(ctx.uid, orderId), usedCheaperFallback: false };
+  }
+  if (name === 'cancel_current_order') {
+    const parsed = z.object({}).strict().safeParse(args);
+    if (!parsed.success) {
+      throw new HttpError(400, `Invalid arguments: ${formatZodError(parsed.error)}`);
+    }
+    let orderId = ctx.sessions.peekSession(ctx.uid)?.lastOrderId;
+    if (!orderId) {
+      const [latest] = await ctx.service.recentOrders(ctx.uid, 1);
+      if (latest && (latest.status === 'PLACED' || latest.status === 'ACCEPTED')) {
+        orderId = latest.order_id;
+      }
+    }
+    if (!orderId) {
+      throw new Error('There is no active order eligible for cancellation.');
+    }
+    const cancelled = await ctx.service.cancel(ctx.uid, orderId);
+    return { result: cancelled, usedCheaperFallback: false };
   }
   if (name === 'track_order' || name === 'cancel_order') {
     throw new Error('Order history is only available on explicit request.');

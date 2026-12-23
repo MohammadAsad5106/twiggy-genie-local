@@ -35,7 +35,7 @@ test('tryHandleOrderCommand handles history, repeat, tracking, Hindi status, and
     assert.ok(repeated?.preview?.preview_id);
     await service.setCartItem(uid, 'D0001', 0);
 
-    const cancelled = await tryHandleOrderCommand(service, uid, 'cancel it');
+    const cancelled = await tryHandleOrderCommand(service, uid, 'cancel my last order');
     assert.equal(cancelled?.cancelled, true);
     assert.equal((await service.track(uid, placed.order_id)).status, 'CANCELLED');
   } finally {
