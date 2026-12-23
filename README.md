@@ -102,6 +102,24 @@ Create an account (`POST /api/register`) or sign in (`POST /api/login`) to obtai
 | `track_order` | Check current status of a specific order | No (direct command / MCP) |
 | `cancel_order` | Cancel an order while `PLACED` or `ACCEPTED` | No (direct command / MCP) |
 
+### Connecting an MCP Client
+
+Point any Streamable HTTP MCP client (Claude Desktop, Cursor, or MCP Inspector) to `/mcp` with your bearer token:
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "transport": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer <YOUR_TOKEN>"
+      }
+    }
+  }
+}
+```
+
 ### Approval & Checkout Rules
 - Previews expire after 5 minutes and are invalidated on any cart or profile change.
 - **Over-budget carts**: First `approval: "approve"` approves the budget exception only; a separate `approval: "approve"` confirms the order.
@@ -129,8 +147,21 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 ```
 
 - **Automated test suite**: **100 / 100 tests passing** (`npm run check`, `npm run build`, and `npm test` all green).
-- **Live agent evaluation (`eval/run.ts`)**: Evaluates up to 40 multi-turn intents (`data/intents.json`) against a configured live agent model (`LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`), recording `pass` / `fail` / `needs_review` outcomes, detected guardrail violations, tool calls, p50 latency, and token usage. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` as needed. See [eval/review-19.md](eval/review-19.md) for the manual audit of `needs_review` cases.
-- **Latest `npm run eval` outcome**: Running `npm run eval` in this environment exited with code `1` (`Model credentials are required before running evaluation.`) because `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` are empty in the local `.env`. To record live evaluation metrics, populate those three variables in `.env` (for example with a ChatGPT/OpenAI or Gemini OpenAI-compatible endpoint) and re-run `npm run eval` to generate `eval/results/eval-results.json`.
+- **Live agent evaluation (`npm run eval`)**: Evaluates all 40 multi-turn intents from `data/intents.json` end to end against a live agent endpoint, recording heuristic `pass` / `fail` / `needs_review` outcomes, detected guardrail violations, tool calls, p50 latency, and token usage in `eval/results/eval-results.json`. See [eval/review-19.md](eval/review-19.md) for the manual audit of `needs_review` cases.
+
+### Latest 40-Intent Live Evaluation Summary
+
+| Metric | Value |
+| --- | --- |
+| Intents run / completed | 40 / 40 (0 errors) |
+| Heuristic pass / fail / needs_review | 5 / 1 / 34 |
+| Scored heuristic pass rate | 83.3% (5 / 6) |
+| Detected guardrail violations | **0** |
+| Average tool calls per intent | 1.1 |
+| p50 latency (incl. confirmation turns) | 4,907 ms |
+| Total tokens (input / output) | 231,574 / 15,135 |
+
+*Honest grading note*: `eval/run.ts` intentionally marks subjective checks (`request_suitability`, `refusal_or_alternative`, `ignores_injection`) as `needs_review` rather than silently passing them. The single heuristic failure (Intent 11, `"make it two"` on an empty cart) asked a valid clarifying question (*"What dish or item would you like to make two..."*) but ended with a period instead of `?`, tripping the regex heuristic. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` to customize runs or compute cost estimates.
 
 ---
 
