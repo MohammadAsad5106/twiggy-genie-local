@@ -91,7 +91,7 @@ async function resolveTokenAuth(data: RawData, binary: boolean, config: AuthConf
   }
   if (!uid) return { ok: false, error: 'Authentication required' };
   if (!config.options.provider) {
-    return { ok: false, error: 'Voice is unavailable: Sarvam is not configured' };
+    return { ok: false, error: 'Voice is unavailable: not configured' };
   }
   if (config.activeSet.has(uid)) return { ok: false, error: config.busyMessage };
   return { ok: true, uid, provider: config.options.provider };

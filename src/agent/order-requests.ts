@@ -79,7 +79,7 @@ export async function tryHandleOrderCommand(
 
   if (cancelMatch) {
     await service.cancel(uid, orderId);
-    return { reply: 'Your simulated order has been cancelled.', cancelled: true };
+    return { reply: 'Your order has been cancelled.', cancelled: true };
   }
   const tracked = await service.track(uid, orderId);
   return { reply: `Order status: ${tracked.status.replaceAll('_', ' ').toLowerCase()}.` };
