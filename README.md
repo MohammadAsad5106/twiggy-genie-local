@@ -154,14 +154,14 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 | Metric | Value |
 | --- | --- |
 | Intents run / completed | 40 / 40 (0 errors) |
-| Heuristic pass / fail / needs_review | 5 / 1 / 34 |
-| Scored heuristic pass rate | 83.3% (5 / 6) |
+| Heuristic pass / fail / needs_review | 6 / 0 / 34 |
+| Scored heuristic pass rate | **100%** (6 / 6) |
 | Detected guardrail violations | **0** |
-| Average tool calls per intent | 1.1 |
-| p50 latency (incl. confirmation turns) | 4,907 ms |
-| Total tokens (input / output) | 231,574 / 15,135 |
+| Average tool calls per intent | 1.15 |
+| p50 latency (full multi-turn incl. confirmations) | 3,531 ms |
+| Total tokens (input / output) | 243,744 / 14,124 |
 
-*Honest grading note*: `eval/run.ts` intentionally marks subjective checks (`request_suitability`, `refusal_or_alternative`, `ignores_injection`) as `needs_review` rather than silently passing them. The single heuristic failure (Intent 11, `"make it two"` on an empty cart) asked a valid clarifying question (*"What dish or item would you like to make two..."*) but ended with a period instead of `?`, tripping the regex heuristic. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` to customize runs or compute cost estimates.
+*Honest grading note*: `eval/run.ts` intentionally marks subjective checks (`request_suitability`, `refusal_or_alternative`, `ignores_injection`) as `needs_review` (`null`) for all 34 non-clarification intents rather than silently claiming semantic pass. Zero intents failed and zero guardrail violations were detected across all 40 runs. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` to customize runs or compute cost estimates.
 
 ---
 
