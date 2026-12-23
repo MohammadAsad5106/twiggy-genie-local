@@ -13,7 +13,18 @@ let currentProfile;
 let busy = false;
 let itemCount = 0;
 let sharedRole = null;
+let hasPendingParticipantApproval = false;
+let activeSharedOrder = null;
 const idleMs = 15 * 60 * 1000;
+const STATUS_LABELS = {
+  PLACED: 'Order placed',
+  ACCEPTED: 'Accepted by restaurant',
+  PREPARING: 'Preparing',
+  OUT_FOR_DELIVERY: 'On the way',
+  DELIVERED: 'Delivered',
+  CANCELLED: 'Cancelled',
+};
+const EXPIRED_GROUP_MESSAGE = 'This group ended or your link expired. You are viewing your personal cart.';
 let pageId = crypto.randomUUID();
 let deadline = 0;
 let idleTimer;
@@ -143,7 +154,7 @@ async function openWorkspace() {
   $('#password').value = '';
   void refreshPreferences();
   connectOrderStream();
-  if(groupToken){$('#group-open').hidden=false;await openGroup();}
+  if(groupToken){$('#group-open').hidden=false;if(!(activeSharedOrder&&!groupJoinError))await openGroup();}
 }
 
 $('#register').onclick = () => {
@@ -228,10 +239,11 @@ $('#profile-form').onsubmit = async event => {
 function updateControls() {
   $('#new-chat').disabled = busy;
   $('#preview').hidden = sharedRole==='participant' || !!review.querySelector('button');
-  $('#preview').disabled = busy || !itemCount;
+  $('#preview').disabled = busy || !itemCount || hasPendingParticipantApproval;
   $('#send').disabled = busy;
-  for (const button of document.querySelectorAll('#review button, [data-profile], .stepper button')) {
-    button.disabled = busy || button.hasAttribute('data-limit');
+  for (const button of document.querySelectorAll('#review button, [data-profile], .stepper button, #budget-approval button')) {
+    const blockedByParticipantApproval = hasPendingParticipantApproval && button.closest('#review') && button.classList.contains('primary');
+    button.disabled = busy || button.hasAttribute('data-limit') || blockedByParticipantApproval;
   }
 }
 async function cartAction(action) {
@@ -271,16 +283,149 @@ function stepButton(item, delta) {
   return button;
 }
 
+function formatSharedStatusMessage(order) {
+  const place = order.restaurant_name || 'the restaurant';
+  switch (order.status) {
+    case 'PLACED': return `Shared order placed at ${place}.`;
+    case 'ACCEPTED': return `${place} accepted the shared order.`;
+    case 'PREPARING': return `${place} is preparing the shared order.`;
+    case 'OUT_FOR_DELIVERY': return `The shared order from ${place} is out for delivery.`;
+    case 'DELIVERED': return `The shared order from ${place} has been delivered.`;
+    case 'CANCELLED': return `The shared order from ${place} was cancelled.`;
+    default: return `Shared order status: ${order.status}.`;
+  }
+}
+
+function renderSharedOrderStatus(order) {
+  const panel = $('#group-order-status');
+  if (!order || sharedRole === 'participant') {
+    panel.hidden = true;
+    panel.replaceChildren();
+    panel.className = 'group-order-status';
+    return;
+  }
+  const active = order.status !== 'DELIVERED' && order.status !== 'CANCELLED';
+  const label = STATUS_LABELS[order.status] || order.status;
+  const heading = node('strong', `${order.group_code ? `Group ${order.group_code} · ` : 'Shared order · '}${label}`);
+  const metaParts = [];
+  if (order.restaurant_name) metaParts.push(order.restaurant_name);
+  if (typeof order.total === 'number') metaParts.push(`₹${order.total}`);
+  if (active && typeof order.eta_minutes === 'number') metaParts.push(`Est. ${order.eta_minutes} min`);
+  const meta = node('p', metaParts.join(' · ') || 'Order update');
+  const note = node(
+    'p',
+    order.status === 'DELIVERED'
+      ? 'The host’s shared order has arrived.'
+      : order.status === 'CANCELLED'
+        ? 'The host cancelled this shared order.'
+        : 'The host placed this shared order. Live updates appear in the chat.',
+    'group-order-status-note',
+  );
+  panel.className =
+    'group-order-status' +
+    (order.status === 'DELIVERED' ? ' is-delivered' : order.status === 'CANCELLED' ? ' is-cancelled' : '');
+  panel.replaceChildren(heading, meta, note);
+  panel.hidden = false;
+}
+
+function ensureSharedOrderCard(order) {
+  if (!order || !order.order_id) return;
+  const message = order.message || formatSharedStatusMessage(order);
+  const existing = messages.querySelector(`.order-card[data-order-id="${CSS.escape(order.order_id)}"]`);
+  if (existing) {
+    updateOrderCard(existing, { status: order.status, message });
+    return;
+  }
+  $('#welcome').hidden = true;
+  seenOrderStatuses.add(`${order.order_id}:${order.status}`);
+  messages.append(orderCard({ ...order, shared: true, message }));
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function budgetLimitLabel(source, limit) {
+  if (source === 'participant') return `your ₹${limit} budget`;
+  if (source === 'host') return `the host’s ₹${limit} budget`;
+  return `the ₹${limit} budget`;
+}
+
+function renderBudgetApproval(cart) {
+  const panel = $('#budget-approval');
+  const participantApproval = cart.budget_approval || null;
+  const pendingApprovals = Array.isArray(cart.pending_budget_approvals) ? cart.pending_budget_approvals : [];
+  hasPendingParticipantApproval = sharedRole === 'host' && pendingApprovals.length > 0;
+
+  if (sharedRole === 'participant' && participantApproval && participantApproval.required) {
+    panel.className = 'budget-approval' + (participantApproval.approved ? ' is-approved' : '');
+    const limitText = budgetLimitLabel(participantApproval.budget_source, participantApproval.budget_limit);
+    if (participantApproval.approved) {
+      panel.replaceChildren(
+        node('strong', 'Over budget approved'),
+        node('p', `You approved ₹${participantApproval.cart_total} (₹${participantApproval.over_amount} over ${limitText}). The host can now place this order.`),
+      );
+    } else {
+      const button = node('button', 'Approve over budget', 'primary');
+      button.type = 'button';
+      button.onclick = () => cartAction(async () => {
+        await api('/api/group/approve-budget', 'POST', {});
+        await refresh();
+      });
+      panel.replaceChildren(
+        node('strong', 'Over budget — approval needed'),
+        node('p', `This shared cart totals ₹${participantApproval.cart_total} (₹${participantApproval.over_amount} over ${limitText}). The host cannot place this order until you approve.`),
+        button,
+      );
+    }
+    panel.hidden = false;
+    return;
+  }
+
+  if (hasPendingParticipantApproval) {
+    const worst = pendingApprovals.reduce((a, b) => (b.over_amount > a.over_amount ? b : a));
+    panel.className = 'budget-approval';
+    panel.replaceChildren(
+      node('strong', 'Waiting for participant approval'),
+      node('p', `A participant added items over budget (₹${worst.over_amount} over ₹${worst.budget_limit}). Ordering is locked until they approve from their side.`),
+    );
+    panel.hidden = false;
+    return;
+  }
+
+  panel.hidden = true;
+  panel.replaceChildren();
+  panel.className = 'budget-approval';
+}
+
 function renderCart(cart) {
   const previousRole=sharedRole;
   sharedRole=cart.shared_role||null;
   $('#group-indicator').hidden=!sharedRole;
   const groupLabel=cart.group_code?`Group ${cart.group_code} · `:'';
   $('#group-indicator').textContent=sharedRole==='participant'?`${groupLabel}Shared cart · Participant`:sharedRole==='host'?`${groupLabel}Shared cart · You are the host`:'';
-  if(previousRole==='participant'&&sharedRole!=='participant'){
-    groupJoinState=null;groupJoinError='This group ended or your link expired. You are viewing your personal cart.';
-    $('#group-join-error').textContent=groupJoinError;$('#group-join-error').hidden=false;
+  if(sharedRole==='participant'){
+    activeSharedOrder=null;
+  }else if(cart.shared_order){
+    activeSharedOrder=cart.shared_order;
+    if(groupJoinError===EXPIRED_GROUP_MESSAGE||groupJoinError==='Invalid or expired group link'){
+      groupJoinError='';
+      $('#group-join-error').textContent='';
+      $('#group-join-error').hidden=true;
+    }
+    groupJoinState=null;
+    ensureSharedOrderCard(activeSharedOrder);
   }
+  if(previousRole==='participant'&&sharedRole!=='participant'){
+    groupJoinState=null;
+    if(cart.shared_order){
+      groupJoinError='';
+      $('#group-join-error').textContent='';
+      $('#group-join-error').hidden=true;
+    }else{
+      groupJoinError=EXPIRED_GROUP_MESSAGE;
+      $('#group-join-error').textContent=groupJoinError;$('#group-join-error').hidden=false;
+    }
+  }
+  renderSharedOrderStatus(activeSharedOrder);
+  renderBudgetApproval(cart);
   $('#group-share').hidden=sharedRole==='participant';
   $('#group-leave').hidden=sharedRole!=='participant';
   const signature=JSON.stringify(cart.items);
@@ -395,7 +540,27 @@ function addLiveOrderUpdate(event) {
 }
 function handleOrderStatusEvent(event) {
   if (!event || !event.order_id || !event.status) return;
-  const card = messages.querySelector(`.order-card[data-order-id="${CSS.escape(event.order_id)}"]`);
+  if (event.shared) {
+    activeSharedOrder = {
+      ...(activeSharedOrder && activeSharedOrder.order_id === event.order_id ? activeSharedOrder : {}),
+      ...event,
+    };
+    if (sharedRole === 'participant') {
+      void refresh().catch(() => {});
+    } else {
+      if (groupJoinError === EXPIRED_GROUP_MESSAGE || groupJoinError === 'Invalid or expired group link') {
+        groupJoinError = '';
+        $('#group-join-error').textContent = '';
+        $('#group-join-error').hidden = true;
+      }
+      renderSharedOrderStatus(activeSharedOrder);
+    }
+  }
+  let card = messages.querySelector(`.order-card[data-order-id="${CSS.escape(event.order_id)}"]`);
+  if (!card && event.shared && (Array.isArray(event.items) || event.restaurant_name)) {
+    ensureSharedOrderCard(event);
+    card = messages.querySelector(`.order-card[data-order-id="${CSS.escape(event.order_id)}"]`);
+  }
   if (card) updateOrderCard(card, event);
   const key = `${event.order_id}:${event.status}`;
   if (seenOrderStatuses.has(key)) return;

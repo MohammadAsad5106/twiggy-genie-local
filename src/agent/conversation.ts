@@ -15,6 +15,7 @@ export type AgentRunner = (
 
 export type TurnOutcome = {
   placedOrder: boolean;
+  orderId?: string;
 };
 
 type TurnPreviewState = {
@@ -98,7 +99,7 @@ export class Conversation {
     message: string,
     current: PendingPreview,
     emit: Emit,
-  ): Promise<{ handled: boolean; placedOrder: boolean }> {
+  ): Promise<{ handled: boolean; placedOrder: boolean; orderId?: string }> {
     if (YES_PATTERN.test(message)) {
       try {
         const approval = current.awaitingSecondConfirmation ? 'approve again' : 'approve';
@@ -122,7 +123,7 @@ export class Conversation {
         this.sessions.rememberOrder(uid, result.order_id);
         emit('order', result);
         emit('text', 'Your simulated order has been placed.');
-        return { handled: true, placedOrder: true };
+        return { handled: true, placedOrder: true, orderId: result.order_id };
       } catch (error) {
         this.clearPendingPreview(uid);
         const detail = error instanceof Error ? error.message : String(error);
@@ -226,7 +227,7 @@ export class Conversation {
     const current = this.sessions.peekSession(uid)?.pending;
     if (current) {
       const outcome = await this.handlePendingReply(service, uid, message, current, emit);
-      if (outcome.handled) return { placedOrder: outcome.placedOrder };
+      if (outcome.handled) return { placedOrder: outcome.placedOrder, orderId: outcome.orderId };
     }
 
     if (await this.handleDirectOrderCommand(service, uid, message, emit)) {
