@@ -88,7 +88,7 @@ Create an account (`POST /api/register`) or sign in (`POST /api/login`) to obtai
 
 ```bash
 # Sign in (or use POST /api/register to create a new account)
-curl -X POST http://127.0.0.1:3000/api/login \
+curl -X POST https://twiggy-genie-local.onrender.com/api/login \
   -H "Content-Type: application/json" \
   -d '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
 # Response: {"token":"<YOUR_TOKEN>","profile":{...}}
@@ -97,7 +97,7 @@ curl -X POST http://127.0.0.1:3000/api/login \
 PowerShell equivalent:
 
 ```powershell
-$res = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3000/api/login `
+$res = Invoke-RestMethod -Method Post -Uri https://twiggy-genie-local.onrender.com/api/login `
   -ContentType "application/json" `
   -Body '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
 $res.token
@@ -111,7 +111,7 @@ $res.token
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "http://127.0.0.1:3000/mcp",
+      "url": "https://twiggy-genie-local.onrender.com/mcp",
       "transport": "streamable-http",
       "headers": {
         "Authorization": "Bearer <YOUR_TOKEN>"
@@ -124,7 +124,7 @@ $res.token
 Quick check with MCP Inspector:
 
 ```bash
-npx @modelcontextprotocol/inspector --cli http://127.0.0.1:3000/mcp \
+npx @modelcontextprotocol/inspector --cli https://twiggy-genie-local.onrender.com/mcp \
   --transport http --header "Authorization: Bearer <YOUR_TOKEN>" --method tools/list
 ```
 
