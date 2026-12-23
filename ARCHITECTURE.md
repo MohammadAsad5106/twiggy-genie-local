@@ -32,27 +32,6 @@ flowchart TD
     GENIE -->|"Allowlisted tools<br/>(no place_order)"| RULES
 ```
 
-## Checkout Approval & Live Tracking Flow (G3)
-
-```mermaid
-sequenceDiagram
-    participant U as Customer (Web UI / MCP)
-    participant A as Genie Conversation
-    participant C as CommerceService (PostgreSQL)
-    participant S as OrderStreamManager (SSE)
-
-    U->>A: "Order my usual from Spice Kitchen 79"
-    A->>C: orderUsual() -> validate city, diet, allergens, open status
-    C-->>A: Fresh 5-min Preview (preview_id redacted from LLM)
-    A-->>U: Review card + explicit confirmation prompt
-    U->>A: "yes" (or UI Approve button / MCP place_order)
-    A->>C: place(preview_id, "approve") [SELECT ... FOR UPDATE]
-    Note over C: Separate gates for over-budget<br/>and high-value (> INR 2,000) orders
-    C-->>U: PlacedOrderResult (status: PLACED)
-    C->>S: onOrderChange({ type: "placed" })
-    S-->>U: SSE order_status: PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
-```
-
 ## Core Components
 
 | Layer | Key Modules | Responsibilities |
