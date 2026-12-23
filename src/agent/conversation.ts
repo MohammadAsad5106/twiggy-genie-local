@@ -122,7 +122,7 @@ export class Conversation {
         }
         this.sessions.rememberOrder(uid, result.order_id);
         emit('order', result);
-        emit('text', 'Your simulated order has been placed.');
+        emit('text', 'Your order has been placed.');
         return { handled: true, placedOrder: true, orderId: result.order_id };
       } catch (error) {
         this.clearPendingPreview(uid);

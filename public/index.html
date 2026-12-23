@@ -34,7 +34,7 @@
       </div>
       <div class="form-pane">
         <div class="entry">
-          <div class="kicker"><svg><use href="#star"/></svg> Food ordering simulator</div>
+          <div class="kicker"><svg><use href="#star"/></svg> Food ordering assistant</div>
           <h1 id="auth-title">Welcome back</h1>
           <p id="auth-copy">Sign in to start ordering with Genie.</p>
           <form id="auth-form">
@@ -58,7 +58,6 @@
       <header>
         <div class="brand"><svg><use href="#bowl"/></svg>Twiggy Genie</div>
         <button class="location" data-profile><svg><use href="#pin"/></svg><span id="place"></span></button>
-        <span class="sim">Simulator</span>
         <button id="new-chat" type="button" title="Start fresh and keep your cart">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat
         </button>
@@ -97,10 +96,7 @@
               <button id="voice-stop" type="button" hidden>End call</button>
               <button id="send" class="primary icon" type="submit" aria-label="Send" title="Send"><svg><use href="#arrow"/></svg></button>
             </form>
-            <div class="dock-bottom">
-              <button id="voice-info" title="How voice works">Sarvam voice · Continuous call</button>
-              <input id="voice-enabled" type="checkbox" hidden>
-            </div>
+            <input id="voice-enabled" type="checkbox" hidden>
             <audio id="voice-audio"></audio>
           </div>
         </section>
@@ -123,7 +119,7 @@
             <button data-profile><svg><use href="#sliders"/></svg>Food preferences<span>Edit</span></button>
             <p id="summary"></p>
           </section>
-          <p class="notice">Orders are simulated. Menu labels can’t guarantee allergen safety. Weather suggestions send your city centre to Open-Meteo.</p>
+          <p class="notice">Menu labels can’t guarantee allergen safety. Weather suggestions send your city centre to Open-Meteo.</p>
         </aside>
       </div>
     </section>
@@ -142,12 +138,6 @@
       <p class="error" role="alert"></p>
       <button class="primary">Save preferences</button>
     </form>
-  </dialog>
-  <dialog id="voice-dialog" aria-labelledby="voice-title">
-    <h2 id="voice-title">How voice works<button class="icon close" aria-label="Close"><svg><use href="#close"/></svg></button></h2>
-    <p>Start a call and speak naturally. After a pause, your words are sent automatically. Speak again to interrupt a reply; end the call to stop the microphone.</p>
-    <p>Review the order before saying “yes” or “haan” to approve it. Spoken confirmations can place a simulated order.</p>
-    <p>Voice audio and replies selected for playback go to Sarvam for processing.</p>
   </dialog>
   <dialog id="group-dialog" aria-labelledby="group-title">
     <h2 id="group-title">Group order<button type="button" class="icon close" aria-label="Close"><svg><use href="#close"/></svg></button></h2>

@@ -30,7 +30,7 @@ function applyTrackerState(card, status, message) {
       badge.textContent = 'Delivered';
       badge.className = 'order-card-badge is-delivered';
     } else {
-      badge.textContent = 'Live \u00b7 Simulated';
+      badge.textContent = 'Live';
       badge.className = 'order-card-badge';
     }
   }
@@ -44,7 +44,7 @@ export function orderCard(order){
   const title=document.createElement('strong');
   const isShared=Boolean(order.shared||order.is_group_order);
   title.textContent=isShared?(order.group_code?`Group order ${order.group_code}`:'Shared order placed'):'Order placed';
-  const badge=document.createElement('span');badge.className='order-card-badge';badge.textContent='Live \u00b7 Simulated';heading.append(title,badge);card.append(heading);
+  const badge=document.createElement('span');badge.className='order-card-badge';badge.textContent='Live';heading.append(title,badge);card.append(heading);
   if(order.restaurant_name){const restaurant=document.createElement('p');restaurant.className='order-card-restaurant';restaurant.textContent=order.restaurant_name;card.append(restaurant);}
   const tracker=document.createElement('ol');tracker.className='order-tracker';tracker.setAttribute('aria-label','Order progress');
   for(const stage of STAGES){const step=document.createElement('li');step.className='order-step';step.textContent=stage.label;tracker.append(step);}

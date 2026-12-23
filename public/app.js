@@ -203,7 +203,6 @@ $('#logout').onclick = () => {
   sessionStorage.removeItem('twiggy-token');
   location.reload();
 };
-$('#voice-info').onclick = () => $('#voice-dialog').showModal();
 for (const button of document.querySelectorAll('.close')) {
   button.onclick = () => button.closest('dialog').close();
 }
