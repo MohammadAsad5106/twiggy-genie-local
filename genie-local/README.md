@@ -14,11 +14,14 @@ Requires Node.js 24 and npm. From this directory:
 
 ```powershell
 npm install
-$env:NEBIUS_API_KEY = "your Nebius Token Factory API key"
+Copy-Item .env.example .env
+# Fill in the chat settings below before starting the server.
 npm run dev
 ```
 
-Open http://127.0.0.1:3000 and create an account. Alternatively, put `NEBIUS_API_KEY=your-key` in a `.env` file in this directory. If the server started without a Nebius key in its environment, it can pick up the key from `.env` on the next request. Keep the key private: it stays on the server and is never sent to the browser or model as context. Without a key the commerce API and MCP still work, but chat reports a configuration error. The default model is `deepseek-ai/DeepSeek-V4.1-Flash-1017`; `NEBIUS_MODEL` can override it, and `NEBIUS_BASE_URL` can select the endpoint. Model access, rate limits, and billing depend on your Nebius account. SQLite data is persisted in `genie.sqlite`; set `DB_PATH` to change its path. Only loopback access is supported. No public deployment or multi-user security hardening is provided.
+Use any OpenAI-compatible API key. Set `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` in `.env`, then restart the server. Use the API base URL without `/chat/completions`. The endpoint and model must support streaming Chat Completions and tool calls. Keep your key private. Without chat credentials the commerce API and MCP still work.
+
+Open http://127.0.0.1:3000 and create an account. SQLite data is persisted in `genie.sqlite`; set `DB_PATH` to change its path. Only loopback access is supported. No public deployment or multi-user security hardening is provided.
 
 The city selector offers Bengaluru, Mumbai, Delhi, Hyderabad, Pune and Chennai. If you change cities with items in your cart, remove those items before ordering from the new city.
 
@@ -54,10 +57,10 @@ The evaluation defaults to all 40 supplied intents and calls the live model (set
 
 For a targeted rerun, set `EVAL_IDS` to comma-separated intent IDs. Set `EVAL_OUTPUT` to a separate filename to preserve previous results.
 
-The agent bounds tool steps and displays tool activity. Restaurant descriptions are omitted from search and menu results. Only recognized catalogue city and allergen values, plus the validated diet and budget, are included in model profile context; commerce still checks the full saved profile. The Nebius integration uses streaming, but real model availability and tool-call behavior must be verified with an actual key and quota.
+The agent bounds tool steps and displays tool activity. Restaurant descriptions are omitted from search and menu results. Only recognized catalogue city and allergen values, plus the validated diet and budget, are included in model profile context; commerce still checks the full saved profile. Check model availability and tool calling with your provider.
 
 Search supports dish and restaurant keywords, price, ETA, rating, vegetarian and spice filters. Restaurant descriptions are omitted from menu and search results because they are untrusted free text. Other tool and user data must still be treated as untrusted; this does not eliminate prompt injection.
 
 When a customer explicitly names a dish whose dataset variants all list one of their saved allergens, the chat refuses that request before contacting the model. A narrow streaming filter qualifies common unsupported allergen-free claims and suggestions to remove dietary filters. Both checks are conservative aids, not comprehensive semantic or medical safety guarantees; dataset labels cannot establish allergen safety.
 
-The app retries temporary HTTP 429 and 503 responses up to twice, with backoff and a visible notice. It does not retry tool actions or a partially streamed response. It uses the configured Nebius model and does not automatically fall back to Gemini. It requests low reasoning effort to preserve the previous low-latency preference; actual support and interpretation depend on Nebius and the selected model.
+The app retries temporary HTTP 429 and 503 responses up to twice, with backoff and a visible notice. It does not retry tool actions or a partially streamed response.

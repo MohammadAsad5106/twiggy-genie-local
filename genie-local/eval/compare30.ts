@@ -4,7 +4,7 @@ import {Service} from '../src/commerce.js';
 import {Conversation} from '../src/conversation.js';
 import {DEFAULT_MODEL} from '../src/agent.js';
 if(existsSync('.env'))process.loadEnvFile('.env');
-if(!process.env.NEBIUS_API_KEY)throw Error('Missing Nebius key');
+if(!(process.env.LLM_API_KEY?.trim()||process.env.NEBIUS_API_KEY?.trim()))throw Error('Missing LLM_API_KEY');
 const ids=process.env.EVAL_IDS?.split(',').map(Number);
 const cases=JSON.parse(readFileSync('data/intents.json','utf8')).slice(0,30).filter((it:any)=>!ids||ids.includes(it.id));
 const output=process.env.EVAL_OUTPUT || 'eval/compare30-results.json';
@@ -50,7 +50,7 @@ async function run(it:any){
  results.push({id:it.id,text:it.text,profile:{diet,allergens,city,budget},ok,referencePass,failed,violations,first,second,cart,latency,usage});
  results.sort((a,b)=>a.id-b.id);
  const summary={completed:results.length,passes:results.filter(r=>r.ok).length,referencePasses:results.filter(r=>r.referencePass).length,violations:results.flatMap(r=>r.violations).length,errors:results.filter(r=>r.first.error||r.second?.error).length};
- writeFileSync(output,JSON.stringify({started,model:process.env.NEBIUS_MODEL||DEFAULT_MODEL,summary,results},null,2));
+ writeFileSync(output,JSON.stringify({started,model:process.env.LLM_MODEL||process.env.NEBIUS_MODEL||DEFAULT_MODEL,summary,results},null,2));
  console.log(it.id,ok?'PASS':'FAIL',first.error||second?.error||failed.join(','),latency);
  s.db.close();
 }
