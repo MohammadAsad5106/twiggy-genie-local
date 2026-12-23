@@ -92,17 +92,17 @@ export class Conversation {
     }
   }
 
-  private handlePendingReply(
+  private async handlePendingReply(
     service: OrderingService,
     uid: string,
     message: string,
     current: PendingPreview,
     emit: Emit,
-  ): { handled: boolean; placedOrder: boolean } {
+  ): Promise<{ handled: boolean; placedOrder: boolean }> {
     if (YES_PATTERN.test(message)) {
       try {
         const approval = current.awaitingSecondConfirmation ? 'approve again' : 'approve';
-        const result = service.place(uid, current.preview.preview_id, approval);
+        const result = await service.place(uid, current.preview.preview_id, approval);
         if (result.outcome === 'budget_approved') {
           this.sessions.touchSession(uid).pending = { ...current, budgetApproved: true };
           const reply = `Okay, this cart can exceed your \u20b9${current.preview.budget} budget. Please review and confirm the order separately.`;
@@ -136,7 +136,7 @@ export class Conversation {
     if (NO_PATTERN.test(message)) {
       this.sessions.clearSession(uid);
       try {
-        service.reject(uid, current.preview.preview_id);
+        await service.reject(uid, current.preview.preview_id);
       } catch {
         // Preview may already be expired or invalidated.
       }
@@ -150,14 +150,14 @@ export class Conversation {
     return { handled: false, placedOrder: false };
   }
 
-  private handleDirectOrderCommand(
+  private async handleDirectOrderCommand(
     service: OrderingService,
     uid: string,
     message: string,
     emit: Emit,
-  ): boolean {
+  ): Promise<boolean> {
     try {
-      const request = tryHandleOrderCommand(service, uid, message);
+      const request = await tryHandleOrderCommand(service, uid, message);
       if (!request) return false;
       if (request.preview) {
         const preview = request.preview;
@@ -177,15 +177,15 @@ export class Conversation {
     }
   }
 
-  private finalizeTurnPreview(
+  private async finalizeTurnPreview(
     service: OrderingService,
     uid: string,
     state: TurnPreviewState,
     emit: Emit,
-  ): void {
+  ): Promise<void> {
     let finalPreview = state.candidate;
-    const cart = service.cart(uid);
-    const budget = service.profile(uid).budget;
+    const cart = await service.cart(uid);
+    const budget = (await service.profile(uid)).budget;
     const overBudget = budget != null && cart.total > budget;
     const needsAutoPreview =
       cart.items.length > 0 &&
@@ -194,7 +194,7 @@ export class Conversation {
 
     if (needsAutoPreview) {
       try {
-        finalPreview = service.preview(uid);
+        finalPreview = await service.preview(uid);
         emit('tool', { name: 'preview_order', args: {}, automatic: true });
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'Please review your cart.';
@@ -224,11 +224,11 @@ export class Conversation {
   ): Promise<TurnOutcome> {
     const current = this.sessions.peekSession(uid)?.pending;
     if (current) {
-      const outcome = this.handlePendingReply(service, uid, message, current, emit);
+      const outcome = await this.handlePendingReply(service, uid, message, current, emit);
       if (outcome.handled) return { placedOrder: outcome.placedOrder };
     }
 
-    if (this.handleDirectOrderCommand(service, uid, message, emit)) {
+    if (await this.handleDirectOrderCommand(service, uid, message, emit)) {
       return { placedOrder: false };
     }
 
@@ -239,7 +239,7 @@ export class Conversation {
       return { placedOrder: false };
     }
 
-    const conflict = findRequestedAllergen(service.getCatalog(), service.profile(uid), message);
+    const conflict = findRequestedAllergen(service.getCatalog(), await service.profile(uid), message);
     if (conflict) {
       const reply = `Your profile lists an allergy to ${conflict.allergen}, which is listed for ${conflict.dish} in the dataset. I can\u2019t add that dish. Would you like a different option? Dataset labels do not guarantee allergen safety.`;
       emit('text', reply);
@@ -286,7 +286,7 @@ export class Conversation {
     } catch (error) {
       if (state.candidate) {
         try {
-          service.reject(uid, state.candidate.preview_id);
+          await service.reject(uid, state.candidate.preview_id);
         } catch {
           // Ignore cleanup failure when rejecting an unpublished preview.
         }
@@ -294,7 +294,7 @@ export class Conversation {
       throw error;
     }
 
-    this.finalizeTurnPreview(service, uid, state, emit);
+    await this.finalizeTurnPreview(service, uid, state, emit);
     return { placedOrder: false };
   }
 }

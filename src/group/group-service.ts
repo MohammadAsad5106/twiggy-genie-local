@@ -20,11 +20,12 @@ export class ParticipantOrderingService implements OrderingService {
     private readonly onCartMutated?: (hostUid: string) => void,
   ) {}
 
-  private ensureActiveMembership(uid: string): void {
+  private async ensureActiveMembership(uid: string): Promise<void> {
     if (uid !== this.participantUid) {
       throw new HttpError(403, 'Participant service is bound to a different user.');
     }
-    if (this.groups.membership(this.participantUid)?.owner !== this.hostUid) {
+    const membership = await this.groups.membership(this.participantUid);
+    if (membership?.owner !== this.hostUid) {
       throw new HttpError(400, 'The shared order has ended.');
     }
   }
@@ -33,73 +34,73 @@ export class ParticipantOrderingService implements OrderingService {
     return this.service.getCatalog();
   }
 
-  profile(uid: string): Profile {
+  profile(uid: string): Promise<Profile> {
     return this.service.profile(uid);
   }
 
-  search(uid: string, query: SearchQuery = {}): SearchResult[] {
-    this.ensureActiveMembership(uid);
+  async search(uid: string, query: SearchQuery = {}): Promise<SearchResult[]> {
+    await this.ensureActiveMembership(uid);
     return this.groups.searchForParticipant(this.hostUid, this.participantUid, query);
   }
 
-  menu(uid: string, restaurantId: string): MenuResult {
-    this.ensureActiveMembership(uid);
+  async menu(uid: string, restaurantId: string): Promise<MenuResult> {
+    await this.ensureActiveMembership(uid);
     return this.groups.menuForParticipant(this.hostUid, this.participantUid, restaurantId);
   }
 
-  cart(uid: string): Cart {
-    this.ensureActiveMembership(uid);
+  async cart(uid: string): Promise<Cart> {
+    await this.ensureActiveMembership(uid);
     return this.service.cart(this.hostUid);
   }
 
-  setCartItem(uid: string, dishId: string, quantity: number): Cart {
-    this.ensureActiveMembership(uid);
-    const updated = this.groups.setCartItem(this.hostUid, this.participantUid, dishId, quantity);
+  async setCartItem(uid: string, dishId: string, quantity: number): Promise<Cart> {
+    await this.ensureActiveMembership(uid);
+    const updated = await this.groups.setCartItem(this.hostUid, this.participantUid, dishId, quantity);
     // Notify caller to invalidate only the host's pending preview without coupling to SessionStore.
     this.onCartMutated?.(this.hostUid);
     return updated;
   }
 
-  preview(_uid: string): Preview {
-    throw new HttpError(403, HOST_ONLY_MESSAGE);
+  preview(_uid: string): Promise<Preview> {
+    return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
   }
 
-  place(_uid: string, _previewId: string, _approval: Approval): PlaceResult {
-    throw new HttpError(403, HOST_ONLY_MESSAGE);
+  place(_uid: string, _previewId: string, _approval: Approval): Promise<PlaceResult> {
+    return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
   }
 
-  reject(_uid: string, _previewId: string): { rejected: true } {
-    throw new HttpError(403, HOST_ONLY_MESSAGE);
+  reject(_uid: string, _previewId: string): Promise<{ rejected: true }> {
+    return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
   }
 
-  invalidatePreviews(_uid: string): void {
-    throw new HttpError(403, HOST_ONLY_MESSAGE);
+  invalidatePreviews(_uid: string): Promise<void> {
+    return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
   }
 
-  repeatLast(_uid: string): Preview {
-    throw new HttpError(403, HOST_ONLY_MESSAGE);
+  repeatLast(_uid: string): Promise<Preview> {
+    return Promise.reject(new HttpError(403, HOST_ONLY_MESSAGE));
   }
 
-  recentOrders(uid: string, limit?: number): TrackedOrder[] {
+  recentOrders(uid: string, limit?: number): Promise<TrackedOrder[]> {
     return this.service.recentOrders(uid, limit);
   }
 
-  track(uid: string, orderId: string): TrackedOrder {
+  track(uid: string, orderId: string): Promise<TrackedOrder> {
     return this.service.track(uid, orderId);
   }
 
-  cancel(uid: string, orderId: string): TrackedOrder {
+  cancel(uid: string, orderId: string): Promise<TrackedOrder> {
     return this.service.cancel(uid, orderId);
   }
 }
 
-export function groupService(
+export async function groupService(
   service: CommerceService,
   groups: GroupOrders,
   user: string,
   onCartMutated?: (hostUid: string) => void,
-): OrderingService {
-  const member = groups.membership(user);
+): Promise<OrderingService> {
+  const member = await groups.membership(user);
   if (!member) return service;
   return new ParticipantOrderingService(service, groups, member.owner, user, onCartMutated);
 }

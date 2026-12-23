@@ -8,7 +8,7 @@ import type { Cart, PlaceResult, Preview } from '../../src/commerce.js';
 import { createApp } from '../../src/http/server.js';
 
 async function startTestServer() {
-  const instance = createApp({ dbPath: ':memory:' });
+  const instance = createApp({ databaseUrl: ':memory:' });
   await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
   const address = instance.server.address() as AddressInfo;
   return { instance, base: `http://127.0.0.1:${address.port}` };

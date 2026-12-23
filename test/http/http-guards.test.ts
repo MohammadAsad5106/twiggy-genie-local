@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isAllowedLocalOrigin,
+  isAllowedOrigin,
   isPlainObject,
   OrderLockCoordinator,
+  parseAllowedOrigins,
   parseLoopbackHost,
+  parseRequestHost,
 } from '../../src/http/http-guards.js';
 
 const originFor = (host: string, port: number) => `${'http'}://${host}:${port}`;
@@ -23,6 +26,17 @@ test('parseLoopbackHost and isAllowedLocalOrigin handle IPv4, localhost, and IPv
   assert.equal(isPlainObject({ ok: true }), true);
   assert.equal(isPlainObject([]), false);
   assert.equal(isPlainObject(null), false);
+});
+
+test('parseRequestHost and isAllowedOrigin support public Render/HTTPS hosts and ALLOWED_ORIGINS', () => {
+  assert.equal(parseRequestHost('twiggy-genie.onrender.com')?.host, 'twiggy-genie.onrender.com');
+  assert.equal(parseRequestHost(''), null);
+  assert.equal(isAllowedOrigin('twiggy-genie.onrender.com', 'https://twiggy-genie.onrender.com'), true);
+  assert.equal(isAllowedOrigin('twiggy-genie.onrender.com', undefined), true);
+  assert.equal(isAllowedOrigin('twiggy-genie.onrender.com', 'https://evil.example'), false);
+  const allowed = parseAllowedOrigins('https://client.example, https://other.example/');
+  assert.equal(isAllowedOrigin('twiggy-genie.onrender.com', 'https://client.example', { allowedOrigins: allowed }), true);
+  assert.equal(isAllowedOrigin('twiggy-genie.onrender.com', 'https://other.example', { allowedOrigins: allowed }), true);
 });
 
 test('OrderLockCoordinator blocks overlapping solo and group turns and releases on completion', async () => {

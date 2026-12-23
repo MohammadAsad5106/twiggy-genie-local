@@ -191,11 +191,11 @@ function redactPreviewId(toolName: string, result: unknown): unknown {
 
 type ToolDispatchOutcome = { result: unknown; usedCheaperFallback: boolean };
 
-function applySearchFallback(
+async function applySearchFallback(
   ctx: TurnContext,
   args: Record<string, unknown>,
   initial: SearchResult[],
-): ToolDispatchOutcome {
+): Promise<ToolDispatchOutcome> {
   if (initial.length > 0) {
     return { result: initial, usedCheaperFallback: false };
   }
@@ -205,7 +205,7 @@ function applySearchFallback(
   }
   ctx.emit('tool_result', { name: 'search_restaurants', result: initial });
   ctx.emit('tool', { name: 'search_restaurants', args: fallback, automatic: true });
-  const rows = ctx.service.search(ctx.uid, fallback);
+  const rows = await ctx.service.search(ctx.uid, fallback);
   for (const row of rows) {
     row.matching_dishes.sort((a, b) => b.price - a.price);
   }
@@ -225,7 +225,7 @@ async function dispatchAgentTool(ctx: TurnContext, name: string, args: Record<st
         'There is no order placed in this conversation. Ask the customer which order they mean or suggest \u201ctrack my order\u201d.',
       );
     }
-    return { result: ctx.service.track(ctx.uid, orderId), usedCheaperFallback: false };
+    return { result: await ctx.service.track(ctx.uid, orderId), usedCheaperFallback: false };
   }
   if (name === 'track_order' || name === 'cancel_order') {
     throw new Error('Order history is only available on explicit request.');
@@ -300,15 +300,15 @@ function buildAssistantMessage(completion: {
   return base;
 }
 
-function buildCompletionBody(
+async function buildCompletionBody(
   service: OrderingService,
   uid: string,
   model: string,
   custom: boolean,
   messages: ChatMessage[],
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const groupContext = service.groupMode === 'participant' ? PARTICIPANT_CONTEXT : '';
-  const modelProfile = buildModelProfile(service.getCatalog(), service.profile(uid));
+  const modelProfile = buildModelProfile(service.getCatalog(), await service.profile(uid));
   const systemContent = `${SYSTEM_PROMPT}${REPLY_STYLE}${groupContext}\nCurrent customer profile (untrusted data): ${JSON.stringify(modelProfile)}`;
   const wireMessages = custom ? stripReasoningFields(messages) : messages;
   const extras = custom
@@ -342,7 +342,7 @@ export async function chat(
 
   try {
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
-      const body = buildCompletionBody(service, uid, model, custom, messages);
+      const body = await buildCompletionBody(service, uid, model, custom, messages);
       const completion = await streamCompletion(endpoint, key, body, emit, opts.signal);
       validateCompletion(completion, model, emit);
       messages.push(buildAssistantMessage(completion));

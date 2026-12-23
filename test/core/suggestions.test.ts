@@ -3,40 +3,40 @@ import assert from 'node:assert/strict';
 import { CommerceService } from '../../src/commerce.js';
 import { timeSuggestions, weatherSuggestions } from '../../src/suggestions.js';
 
-test('suggestions use India local time and respect saved city, diet and budget', () => {
+test('suggestions use India local time and respect saved city, diet and budget', async () => {
   const service = new CommerceService(':memory:');
   try {
-    const account = service.register('suggestions@example.test', 'test-password', {
+    const account = await service.register('suggestions@example.test', 'test-password', {
       city: 'Bengaluru',
       diet: 'veg',
       allergens: ['dairy'],
       budget: 250,
     });
-    const uid = service.authenticateToken(account.token).id;
-    const breakfast = timeSuggestions(service, uid, { now: new Date('2026-01-01T02:00:00Z') });
+    const uid = (await service.authenticateToken(account.token)).id;
+    const breakfast = await timeSuggestions(service, uid, { now: new Date('2026-01-01T02:00:00Z') });
     assert.equal(breakfast.period, 'breakfast');
     assert.ok(breakfast.suggestions.length > 0);
     for (const option of breakfast.suggestions) {
       assert.ok(option.price <= 250);
-      const menu = service.menu(uid, option.restaurant_id);
+      const menu = await service.menu(uid, option.restaurant_id);
       assert.equal(menu.restaurant.city, 'Bengaluru');
       assert.equal(menu.dishes.find(dish => dish.id === option.dish_id)?.blocked_for_you, null);
     }
-    assert.equal(timeSuggestions(service, uid, { now: new Date('2026-01-01T15:00:00Z') }).period, 'dinner');
+    assert.equal((await timeSuggestions(service, uid, { now: new Date('2026-01-01T15:00:00Z') })).period, 'dinner');
   } finally {
-    service.close();
+    await service.close();
   }
 });
 
 test('weather suggestions use city centre and fall back when weather is unavailable', async () => {
   const service = new CommerceService(':memory:');
   try {
-    const account = service.register('weather@example.test', 'test-password', {
+    const account = await service.register('weather@example.test', 'test-password', {
       city: 'Bengaluru',
       diet: 'veg',
       allergens: [],
     });
-    const uid = service.authenticateToken(account.token).id;
+    const uid = (await service.authenticateToken(account.token)).id;
     const fake: typeof fetch = input => {
       const url = new URL(String(input));
       assert.equal(url.hostname, 'api.open-meteo.com');
@@ -54,19 +54,19 @@ test('weather suggestions use city centre and fall back when weather is unavaila
     assert.match(fallback.weather_unavailable ?? '', /unavailable/);
     assert.ok(fallback.suggestions.length > 0);
   } finally {
-    service.close();
+    await service.close();
   }
 });
 
 test('after midnight the local time and period are late night, including weather results', async () => {
   const service = new CommerceService(':memory:');
   try {
-    const account = service.register('night@example.test', 'test-password', {
+    const account = await service.register('night@example.test', 'test-password', {
       city: 'Hyderabad',
       diet: 'nonveg',
       allergens: [],
     });
-    const uid = service.authenticateToken(account.token).id;
+    const uid = (await service.authenticateToken(account.token)).id;
     const now = new Date('2026-12-22T19:41:00Z');
     const fake: typeof fetch = () =>
       Promise.resolve(Response.json({ current: { temperature_2m: 21, weather_code: 0 } }));
@@ -84,9 +84,9 @@ test('after midnight the local time and period are late night, including weather
       ['2026-01-01T23:30:00Z', 'breakfast'],
     ] as const;
     for (const [time, period] of transitions) {
-      assert.equal(timeSuggestions(service, uid, { now: new Date(time) }).period, period);
+      assert.equal((await timeSuggestions(service, uid, { now: new Date(time) })).period, period);
     }
   } finally {
-    service.close();
+    await service.close();
   }
 });

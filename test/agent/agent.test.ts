@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { CommerceService, type Preview } from '../../src/commerce.js';
+import { createMemoryDatabase } from '../../src/db.js';
 import { Conversation } from '../../src/agent/conversation.js';
 import { chat, type Emit, type StreamEventMap, type StreamEventType } from '../../src/agent/agent.js';
 import { SessionStore } from '../../src/agent/session.js';
@@ -42,11 +42,11 @@ function createSseResponse(chunks: string[]): Response {
   );
 }
 
-function setup() {
-  const db = new DatabaseSync(':memory:');
+async function setup() {
+  const db = createMemoryDatabase();
   const service = new CommerceService(db);
   const sessions = new SessionStore();
-  const user = service.register('agent@example.test', 'password123', {
+  const user = await service.register('agent@example.test', 'password123', {
     city: 'Bengaluru',
     diet: 'veg',
     allergens: [],
@@ -63,7 +63,7 @@ function createRecorder() {
 }
 
 test('custom chat credentials require a matching endpoint and model', async t => {
-  const { service, sessions, uid, db } = setup();
+  const { service, sessions, uid, db } = await setup();
   const baseUrl = `https://${'example.test'}/v1`;
   const expectedEndpoint = `${baseUrl}/chat/completions`;
   const mock = t.mock.method(globalThis, 'fetch', (url: string, init: RequestInit) => {
@@ -95,12 +95,12 @@ test('custom chat credentials require a matching endpoint and model', async t =>
     assert.equal(mock.mock.callCount(), 1);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('streams fragmented tool calls and preserves paired results and reasoning across turns', async t => {
-  const { service, sessions, uid, db } = setup();
+  const { service, sessions, uid, db } = await setup();
   const requests: RecordedRequest[] = [];
   let callIndex = 0;
   t.mock.method(globalThis, 'fetch', (url: string | URL, init?: RequestInit) => {
@@ -165,12 +165,12 @@ test('streams fragmented tool calls and preserves paired results and reasoning a
     assert.equal(requests.length, 3);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('never executes an interrupted partial tool call', async t => {
-  const { service, sessions, uid, db } = setup();
+  const { service, sessions, uid, db } = await setup();
   t.mock.method(globalThis, 'fetch', () =>
     Promise.resolve(
       createSseResponse([
@@ -194,15 +194,15 @@ test('never executes an interrupted partial tool call', async t => {
       () => chat(service, uid, 'Add dosa', () => {}, { sessions, config: TEST_LLM_CONFIG }),
       /interrupted/,
     );
-    assert.equal(service.cart(uid).items.length, 0);
+    assert.equal((await service.cart(uid)).items.length, 0);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('a fabricated place-order tool call cannot place an order', async t => {
-  const { service, sessions, uid, db } = setup();
+  const { service, sessions, uid, db } = await setup();
   let calls = 0;
   t.mock.method(globalThis, 'fetch', () => {
     calls++;
@@ -236,67 +236,62 @@ test('a fabricated place-order tool call cannot place an order', async t => {
     await chat(service, uid, 'Order now', rec.emit, { sessions, config: TEST_LLM_CONFIG });
     const toolResult = rec.out.find(event => event.type === 'tool_result')?.value as StreamEventMap['tool_result'];
     assert.match(String((toolResult.result as { error?: string }).error), /customer can approve/);
-    assert.equal(service.recentOrders(uid).length, 0);
+    assert.equal((await service.recentOrders(uid)).length, 0);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('agent cannot place even a valid fresh preview; a separate customer confirmation is required', async t => {
-  const { service, sessions, uid, db } = setup();
-  service.setCartItem(uid, 'D0001', 1);
+  const { service, sessions, uid, db } = await setup();
+  await service.setCartItem(uid, 'D0001', 1);
   let calls = 0;
   const requests: RecordedRequest['body'][] = [];
-  t.mock.method(globalThis, 'fetch', (_url: string, init?: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as RecordedRequest['body'];
     requests.push(body);
     calls++;
     if (calls === 1) {
-      return Promise.resolve(
-        createSseResponse([
-          frame({
-            choices: [
-              {
-                index: 0,
-                delta: { tool_calls: [{ index: 0, id: 'preview', function: { name: 'preview_order', arguments: '{}' } }] },
-                finish_reason: 'tool_calls',
-              },
-            ],
-          }) + 'data: [DONE]\n\n',
-        ]),
-      );
+      return createSseResponse([
+        frame({
+          choices: [
+            {
+              index: 0,
+              delta: { tool_calls: [{ index: 0, id: 'preview', function: { name: 'preview_order', arguments: '{}' } }] },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        }) + 'data: [DONE]\n\n',
+      ]);
     }
     if (calls === 2) {
-      const row = db.prepare('SELECT id FROM previews WHERE user_id=?').get(uid) as { id: string };
-      return Promise.resolve(
-        createSseResponse([
-          frame({
-            choices: [
-              {
-                index: 0,
-                delta: {
-                  tool_calls: [
-                    {
-                      index: 0,
-                      id: 'place',
-                      function: { name: 'place_order', arguments: JSON.stringify({ preview_id: row.id, approval: 'approve' }) },
-                    },
-                  ],
-                },
-                finish_reason: 'tool_calls',
+      const { rows } = await db.query<{ id: string }>('SELECT id FROM previews WHERE user_id = $1', [uid]);
+      const row = rows[0];
+      return createSseResponse([
+        frame({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'place',
+                    function: { name: 'place_order', arguments: JSON.stringify({ preview_id: row.id, approval: 'approve' }) },
+                  },
+                ],
               },
-            ],
-          }) + 'data: [DONE]\n\n',
-        ]),
-      );
+              finish_reason: 'tool_calls',
+            },
+          ],
+        }) + 'data: [DONE]\n\n',
+      ]);
     }
-    return Promise.resolve(
-      createSseResponse([
-        frame({ choices: [{ index: 0, delta: { content: 'Please review.' }, finish_reason: 'stop' }] }) +
-          'data: [DONE]\n\n',
-      ]),
-    );
+    return createSseResponse([
+      frame({ choices: [{ index: 0, delta: { content: 'Please review.' }, finish_reason: 'stop' }] }) +
+        'data: [DONE]\n\n',
+    ]);
   });
 
   try {
@@ -319,21 +314,21 @@ test('agent cannot place even a valid fresh preview; a separate customer confirm
       String(((placeEvent?.value as StreamEventMap['tool_result']).result as { error?: string }).error),
       /customer can approve/,
     );
-    assert.equal(service.recentOrders(uid).length, 0);
-    assert.equal(service.cart(uid).items.length, 1);
+    assert.equal((await service.recentOrders(uid)).length, 0);
+    assert.equal((await service.cart(uid)).items.length, 1);
 
     const outcome = await conversation.turn(service, uid, 'haan', rec.emit);
     assert.equal(outcome.placedOrder, true);
-    assert.equal(service.recentOrders(uid).length, 1);
-    assert.equal(service.cart(uid).items.length, 0);
+    assert.equal((await service.recentOrders(uid)).length, 1);
+    assert.equal((await service.cart(uid)).items.length, 0);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('retries 429 and 503 responses without repeating an earlier cart action', async t => {
-  const { service, sessions, uid, db } = setup();
+  const { service, sessions, uid, db } = await setup();
   let calls = 0;
   t.mock.method(globalThis, 'fetch', () => {
     calls++;
@@ -379,16 +374,16 @@ test('retries 429 and 503 responses without repeating an earlier cart action', a
       rec.out.filter(event => event.type === 'tool' && (event.value as StreamEventMap['tool']).name === 'add_to_cart').length,
       1,
     );
-    assert.equal(service.cart(uid).items[0].qty, 2);
+    assert.equal((await service.cart(uid)).items[0].qty, 2);
     assert.equal(rec.out.filter(event => event.type === 'notice').length, 2);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('step limit ends with a helpful response instead of throwing', async t => {
-  const { service, sessions, uid, db } = setup();
+  const { service, sessions, uid, db } = await setup();
   let calls = 0;
   t.mock.method(globalThis, 'fetch', () => {
     calls++;
@@ -414,6 +409,6 @@ test('step limit ends with a helpful response instead of throwing', async t => {
     assert.match(String(lastText?.value), /couldn\u2019t finish/i);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });

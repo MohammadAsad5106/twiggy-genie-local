@@ -4,9 +4,9 @@ import { CommerceService } from '../../src/commerce.js';
 import { HttpError } from '../../src/http/errors.js';
 import { runTool } from '../../src/tools.js';
 
-function setup() {
+async function setup() {
   const service = new CommerceService(':memory:');
-  const user = service.register('tools@example.test', 'password123', {
+  const user = await service.register('tools@example.test', 'password123', {
     city: 'Bengaluru',
     diet: 'veg',
     allergens: [],
@@ -15,7 +15,7 @@ function setup() {
 }
 
 test('runTool dispatches all commerce tools asynchronously with typed returns', async () => {
-  const { service, uid } = setup();
+  const { service, uid } = await setup();
   try {
     const search = await runTool(service, uid, 'search_restaurants', { query: 'dosa', limit: 3 });
     assert.ok(search.length > 0);
@@ -48,12 +48,12 @@ test('runTool dispatches all commerce tools asynchronously with typed returns', 
     const timed = await runTool(service, uid, 'suggest_by_time', {});
     assert.ok(timed.suggestions.length > 0);
   } finally {
-    service.close();
+    await service.close();
   }
 });
 
 test('runTool rejects unknown tools with 404 and invalid arguments with 400', async () => {
-  const { service, uid } = setup();
+  const { service, uid } = await setup();
   try {
     await assert.rejects(
       () => runTool(service, uid, 'nonexistent_tool', {}),
@@ -64,6 +64,6 @@ test('runTool rejects unknown tools with 404 and invalid arguments with 400', as
       (err: unknown) => err instanceof HttpError && err.status === 400 && /Invalid arguments/.test(err.message),
     );
   } finally {
-    service.close();
+    await service.close();
   }
 });

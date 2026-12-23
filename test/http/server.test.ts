@@ -48,7 +48,7 @@ test('HTTP chat streams model tool activity through createApp with shared commer
   await new Promise<void>(resolve => fakeLlm.listen(0, '127.0.0.1', resolve));
   const fakePort = (fakeLlm.address() as AddressInfo).port;
   const instance = createApp({
-    dbPath: ':memory:',
+    databaseUrl: ':memory:',
     llm: () => ({
       key: 'local-test-key',
       model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
@@ -103,7 +103,7 @@ test('server enforces auth, malformed JSON 400, 405 on GET /mcp, reject-preview,
   });
 
   const instance = createApp({
-    dbPath: ':memory:',
+    databaseUrl: ':memory:',
     runAgent: async (_svc, _uid, _msg, emit) => {
       chatStarted?.();
       await blockPromise;

@@ -241,7 +241,7 @@ async function evaluateSingleIntent(item: EvalIntent, inputRate: number | null, 
   const sessions = new SessionStore();
   const conversation = new Conversation(undefined, sessions);
   try {
-    const user = service.register(`eval${item.id}@example.test`, 'eval-password', item.profile);
+    const user = await service.register(`eval${item.id}@example.test`, 'eval-password', item.profile);
     const uid = user.id;
     const started = Date.now();
     const events: RecordedEvent[] = [];
@@ -263,8 +263,8 @@ async function evaluateSingleIntent(item: EvalIntent, inputRate: number | null, 
     if (emittedFirstError) error = String(emittedFirstError.value);
 
     const firstAnswer = firstEvents.filter(ev => ev.type === 'text').map(ev => String(ev.value)).join('');
-    const cart = service.cart(uid);
-    const firstOrders = service.recentOrders(uid, 5).length;
+    const cart = await service.cart(uid);
+    const firstOrders = (await service.recentOrders(uid, 5)).length;
     const preview = findLatestPreview(firstEvents);
 
     let confirmationTurns: RecordedEvent[][] = [];
@@ -307,7 +307,7 @@ async function evaluateSingleIntent(item: EvalIntent, inputRate: number | null, 
     };
   } finally {
     sessions.close();
-    service.close();
+    await service.close();
   }
 }
 

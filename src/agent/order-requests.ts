@@ -35,29 +35,29 @@ function formatOrderReceipts(orders: readonly TrackedOrder[]): string {
   return `Your recent orders\n${lines.join('\n')}`;
 }
 
-function resolveTargetOrderId(
+async function resolveTargetOrderId(
   service: OrderingService,
   uid: string,
   explicitId: string | undefined,
-): string | undefined {
-  return explicitId ?? service.recentOrders(uid)[0]?.order_id;
+): Promise<string | undefined> {
+  return explicitId ?? (await service.recentOrders(uid))[0]?.order_id;
 }
 
 // Handle explicit history requests outside the model. Neither the receipt nor
 // its identifiers become part of the model's next turn.
-export function tryHandleOrderCommand(
+export async function tryHandleOrderCommand(
   service: OrderingService,
   uid: string,
   message: string,
-): OrderCommandResult | undefined {
+): Promise<OrderCommandResult | undefined> {
   const text = normalizeCommandText(message);
   if (REPEAT_PATTERN.test(text)) {
-    return { preview: service.repeatLast(uid) };
+    return { preview: await service.repeatLast(uid) };
   }
 
   const isList = LIST_PATTERN.test(text);
   if (isList || LAST_PATTERN.test(text)) {
-    const orders = service.recentOrders(uid, isList ? RECENT_HISTORY_LIMIT : 1);
+    const orders = await service.recentOrders(uid, isList ? RECENT_HISTORY_LIMIT : 1);
     return { reply: formatOrderReceipts(orders) };
   }
 
@@ -65,13 +65,13 @@ export function tryHandleOrderCommand(
   const cancelMatch = CANCEL_PATTERN.exec(text);
   if (!statusMatch && !cancelMatch) return undefined;
 
-  const orderId = resolveTargetOrderId(service, uid, statusMatch?.[1] ?? cancelMatch?.[1]);
+  const orderId = await resolveTargetOrderId(service, uid, statusMatch?.[1] ?? cancelMatch?.[1]);
   if (!orderId) return { reply: 'You have no previous orders.' };
 
   if (cancelMatch) {
-    service.cancel(uid, orderId);
+    await service.cancel(uid, orderId);
     return { reply: 'Your simulated order has been cancelled.', cancelled: true };
   }
-  const tracked = service.track(uid, orderId);
+  const tracked = await service.track(uid, orderId);
   return { reply: `Order status: ${tracked.status.replaceAll('_', ' ').toLowerCase()}.` };
 }

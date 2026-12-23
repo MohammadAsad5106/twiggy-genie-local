@@ -1,4 +1,4 @@
-# Twiggy Genie — local simulator
+﻿# Twiggy Genie — local simulator
 
 An independently implemented TypeScript ordering simulator inspired by [Neeraj’s Twiggy Genie](https://github.com/MohammadAsad5106/twiggy-genie-neeraj). The supplied dataset is in `data/`; restaurant and dish IDs are unchanged. This project is separate from the existing prototype.
 
@@ -21,7 +21,7 @@ npm run dev
 
 Use any OpenAI-compatible API key. Set `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL` in `.env`, then restart the server. Use the API base URL without `/chat/completions`. The endpoint and model must support streaming Chat Completions and tool calls. Keep your key private. Without chat credentials the commerce API and MCP still work.
 
-Open http://127.0.0.1:3000 and create an account. SQLite data is persisted in `genie.sqlite`; set `DB_PATH` to change its path. Only loopback access is supported. No public deployment or multi-user security hardening is provided.
+Open http://127.0.0.1:3000 and create an account. All persistent state (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`) is stored in PostgreSQL via `DATABASE_URL` (tables are created automatically on startup). See `render.yaml` and `Dockerfile` for free Neon + Render deployment exposing the live app (`/`), API (`/api`), and MCP endpoint (`/mcp`).
 
 The city selector offers Bengaluru, Mumbai, Delhi, Hyderabad, Pune and Chennai. If you change cities with items in your cart, remove those items before ordering from the new city.
 

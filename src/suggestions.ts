@@ -121,7 +121,7 @@ async function fetchWeatherSnapshot(coordinates: readonly [number, number], fetc
 }
 
 // All supported cities are in India; use their local time rather than the server's timezone.
-export function timeSuggestions(service: OrderingService, uid: string, options?: TimeSuggestionsOptions): TimeSuggestionsResult {
+export async function timeSuggestions(service: OrderingService, uid: string, options?: TimeSuggestionsOptions): Promise<TimeSuggestionsResult> {
   const opts = options ?? {};
   const now = opts.now ?? new Date();
   const limit = opts.limit ?? DEFAULT_SUGGESTION_LIMIT;
@@ -135,8 +135,7 @@ export function timeSuggestions(service: OrderingService, uid: string, options?:
   const period = mealPeriodForHour(hour);
   const pattern = PERIOD_KEYWORDS[period];
 
-  const items: TimeSuggestionItem[] = service
-    .search(uid, { limit: 20 })
+  const items: TimeSuggestionItem[] = (await service.search(uid, { limit: 20 }))
     .flatMap(restaurant =>
       restaurant.matching_dishes.map(dish => ({
         dish_id: dish.id,
@@ -163,9 +162,9 @@ export async function weatherSuggestions(service: OrderingService, uid: string, 
   const now = opts.now ?? new Date();
   const limit = opts.limit ?? DEFAULT_SUGGESTION_LIMIT;
   const fetcher = opts.fetcher ?? fetch;
-  const base = timeSuggestions(service, uid, { now, limit: WEATHER_CANDIDATE_POOL });
+  const base = await timeSuggestions(service, uid, { now, limit: WEATHER_CANDIDATE_POOL });
   const fallback = { ...base, suggestions: base.suggestions.slice(0, limit) };
-  const city = service.profile(uid).city.trim().toLowerCase();
+  const city = (await service.profile(uid)).city.trim().toLowerCase();
   const coordinates = CITY_COORDINATES[city];
   if (!coordinates) {
     return {

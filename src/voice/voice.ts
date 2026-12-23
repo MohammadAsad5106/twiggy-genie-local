@@ -13,7 +13,7 @@ const VOICE_PATHS = new Set(['/api/voice/realtime', '/api/voice/tts']);
 
 export type VoiceOptions = {
   provider: Sarvam | null;
-  userForToken: (token: string) => string;
+  userForToken: (token: string) => string | Promise<string>;
   allowedOrigin: (host: string, origin?: string) => boolean;
 };
 
@@ -79,13 +79,13 @@ function logVoiceError(context: string, error: unknown): void {
 
 type AuthOutcome = { ok: true; uid: string; provider: Sarvam } | { ok: false; error: string };
 
-function resolveTokenAuth(data: RawData, binary: boolean, config: AuthConfig): AuthOutcome {
+async function resolveTokenAuth(data: RawData, binary: boolean, config: AuthConfig): Promise<AuthOutcome> {
   if (binary) return { ok: false, error: config.invalidMessage };
   const payload = parseSocketJson(data);
   if (!payload) return { ok: false, error: config.invalidMessage };
   let uid = '';
   try {
-    uid = typeof payload.token === 'string' ? config.options.userForToken(payload.token) : '';
+    uid = typeof payload.token === 'string' ? await config.options.userForToken(payload.token) : '';
   } catch {
     uid = '';
   }
@@ -142,7 +142,7 @@ function authenticateVoiceSocket(ws: WebSocket, config: AuthConfig, handlers: So
       handlers.onMessage(data, binary, activeSession);
       return;
     }
-    const authResult = resolveTokenAuth(data, binary, config);
+    const authResult = await resolveTokenAuth(data, binary, config);
     if (!authResult.ok) {
       fail(authResult.error);
       return;

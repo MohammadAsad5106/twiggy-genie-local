@@ -8,15 +8,17 @@ import { buildBudgetFallbackArgs, normalizeSearchTerm } from '../../src/search-p
 
 const TEST_LLM_CONFIG = { key: 'test', model: undefined, base: undefined, custom: false };
 
-test('search treats spicy as a filter and respects price, ETA, and profile', () => {
+test('search treats spicy as a filter and respects price, ETA, and profile', async () => {
   const service = new CommerceService(':memory:');
   try {
-    const uid = service.register('x@example.com', 'password123', {
-      city: 'Bengaluru',
-      diet: 'veg',
-      allergens: [],
-    }).id;
-    const rows = service.search(uid, {
+    const uid = (
+      await service.register('x@example.com', 'password123', {
+        city: 'Bengaluru',
+        diet: 'veg',
+        allergens: [],
+      })
+    ).id;
+    const rows = await service.search(uid, {
       query: 'spicy vegetarian dosa',
       max_price: 400,
       max_eta_minutes: 55,
@@ -32,42 +34,46 @@ test('search treats spicy as a filter and respects price, ETA, and profile', () 
       }
     }
   } finally {
-    service.close();
+    await service.close();
   }
 });
 
-test('all restaurant descriptions are omitted from search and menus', () => {
+test('all restaurant descriptions are omitted from search and menus', async () => {
   const service = new CommerceService(':memory:');
   try {
-    const uid = service.register('x@example.com', 'password123', {
-      city: 'Pune',
-      diet: 'nonveg',
-      allergens: [],
-    }).id;
-    const rows = service.search(uid, { query: 'Chaat Point' });
+    const uid = (
+      await service.register('x@example.com', 'password123', {
+        city: 'Pune',
+        diet: 'nonveg',
+        allergens: [],
+      })
+    ).id;
+    const rows = await service.search(uid, { query: 'Chaat Point' });
     assert.ok(rows.some(row => row.id === 'R023'));
     for (const row of rows) assert.ok(!('description' in row));
-    assert.ok(!('description' in service.menu(uid, 'R023').restaurant));
-    const other = service.search(uid, { limit: 20 });
+    assert.ok(!('description' in (await service.menu(uid, 'R023')).restaurant));
+    const other = await service.search(uid, { limit: 20 });
     assert.ok(other.length > 0);
     for (const row of other) assert.ok(!('description' in row));
   } finally {
-    service.close();
+    await service.close();
   }
 });
 
-test('catalogue aliases handle sweets without hijacking restaurant names or specific dishes', () => {
+test('catalogue aliases handle sweets without hijacking restaurant names or specific dishes', async () => {
   const service = new CommerceService(':memory:');
   try {
-    const uid = service.register('category@example.com', 'password123', {
-      city: 'Bengaluru',
-      diet: 'veg',
-      allergens: [],
-    }).id;
+    const uid = (
+      await service.register('category@example.com', 'password123', {
+        city: 'Bengaluru',
+        diet: 'veg',
+        allergens: [],
+      })
+    ).id;
     assert.equal(normalizeSearchTerm('  sweet   dishes '), 'Desserts');
     assert.equal(normalizeSearchTerm('Sweet House'), 'Sweet House');
 
-    const expected = service.search(uid, { cuisine: 'Desserts' });
+    const expected = await service.search(uid, { cuisine: 'Desserts' });
     assert.ok(expected.length > 0);
     for (const term of [
       'desser dishes',
@@ -78,15 +84,15 @@ test('catalogue aliases handle sweets without hijacking restaurant names or spec
       'mithai',
       '\u092e\u0940\u0920\u093e',
     ]) {
-      assert.deepEqual(service.search(uid, { query: term }), expected);
-      assert.deepEqual(service.search(uid, { cuisine: term }), expected);
+      assert.deepEqual(await service.search(uid, { query: term }), expected);
+      assert.deepEqual(await service.search(uid, { cuisine: term }), expected);
     }
-    const named = service.search(uid, { query: 'Sweet House', city: 'Chennai' });
+    const named = await service.search(uid, { query: 'Sweet House', city: 'Chennai' });
     assert.ok(named.length > 0 && named.every(row => row.name.startsWith('Sweet House')));
-    assert.deepEqual(service.search(uid, { query: 'brownie dishes' }), service.search(uid, { query: 'brownie' }));
-    assert.deepEqual(service.search(uid, { cuisine: 'Desserts', min_price: 300, max_price: 400 }), []);
+    assert.deepEqual(await service.search(uid, { query: 'brownie dishes' }), await service.search(uid, { query: 'brownie' }));
+    assert.deepEqual(await service.search(uid, { cuisine: 'Desserts', min_price: 300, max_price: 400 }), []);
   } finally {
-    service.close();
+    await service.close();
   }
 });
 
@@ -109,11 +115,13 @@ test('price fallback respects hard minimums and retains other filters', () => {
 test('chat recovers from an empty dessert price range in the same model tool turn', async t => {
   const service = new CommerceService(':memory:');
   const sessions = new SessionStore();
-  const uid = service.register('range@example.com', 'password123', {
-    city: 'Bengaluru',
-    diet: 'veg',
-    allergens: ['peanut'],
-  }).id;
+  const uid = (
+    await service.register('range@example.com', 'password123', {
+      city: 'Bengaluru',
+      diet: 'veg',
+      allergens: ['peanut'],
+    })
+  ).id;
 
   const requests: Array<{ messages: Array<{ content: string }> }> = [];
   const toolArgs: Array<Record<string, unknown>> = [];
@@ -164,9 +172,9 @@ test('chat recovers from an empty dessert price range in the same model tool tur
     assert.equal(matches[0].price, 223);
     assert.equal(Math.max(...matches.map(dish => dish.price)), 223);
     assert.ok(matches.every(dish => dish.veg_type === 'veg' && !dish.allergens.includes('peanut')));
-    assert.equal(service.cart(uid).items.length, 0);
+    assert.equal((await service.cart(uid)).items.length, 0);
   } finally {
     sessions.close();
-    service.close();
+    await service.close();
   }
 });

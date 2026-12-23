@@ -33,9 +33,9 @@ test('eval/run helpers parse IDs/rates/limits and grade 3-step over-budget high-
   const conversation = new Conversation(undefined, sessions);
   try {
     const profile = { city: 'Bengaluru', diet: 'veg' as const, allergens: [], budget: 600 };
-    const uid = service.register('eval-test@example.test', 'password123', profile).id;
-    service.setCartItem(uid, 'D0001', 6);
-    const preview = service.preview(uid);
+    const uid = (await service.register('eval-test@example.test', 'password123', profile)).id;
+    await service.setCartItem(uid, 'D0001', 6);
+    const preview = await service.preview(uid);
     conversation.notePreview(uid, preview);
 
     const events: RecordedEvent[] = [];
@@ -76,7 +76,7 @@ test('eval/run helpers parse IDs/rates/limits and grade 3-step over-budget high-
     assert.deepEqual(graded.violations, []);
   } finally {
     sessions.close();
-    service.close();
+    await service.close();
   }
 });
 

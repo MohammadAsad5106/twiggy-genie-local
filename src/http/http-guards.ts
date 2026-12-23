@@ -6,16 +6,32 @@ export { formatZodError, HttpError, isPlainObject } from './errors.js';
 
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-export function parseLoopbackHost(hostHeader: string): { hostname: string; host: string; port: string } | null {
+export function parseRequestHost(hostHeader: string): { hostname: string; host: string; port: string } | null {
   const trimmed = hostHeader.trim();
-  if (!trimmed) return null;
+  if (!trimmed || /\s/.test(trimmed)) return null;
   try {
     const parsed = new URL(`http://${trimmed}`);
-    if (!LOCAL_HOSTNAMES.has(parsed.hostname)) return null;
-    return { hostname: parsed.hostname, host: parsed.host, port: parsed.port };
+    if (!parsed.hostname) return null;
+    return { hostname: parsed.hostname.toLowerCase(), host: parsed.host.toLowerCase(), port: parsed.port };
   } catch {
     return null;
   }
+}
+
+export function parseLoopbackHost(hostHeader: string): { hostname: string; host: string; port: string } | null {
+  const parsed = parseRequestHost(hostHeader);
+  if (!parsed || !LOCAL_HOSTNAMES.has(parsed.hostname)) return null;
+  return parsed;
+}
+
+export function parseAllowedOrigins(raw?: string): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map(item => item.trim().toLowerCase().replace(/\/+$/, ''))
+      .filter(Boolean),
+  );
 }
 
 export function isAllowedLocalOrigin(hostHeader: string, originHeader: string | undefined, expectedPort?: number): boolean {
@@ -28,7 +44,45 @@ export function isAllowedLocalOrigin(hostHeader: string, originHeader: string | 
     if (expectedPort !== undefined && expectedPort > 0) {
       return origin.port === String(expectedPort);
     }
-    return origin.host === parsedHost.host;
+    return origin.host.toLowerCase() === parsedHost.host;
+  } catch {
+    return false;
+  }
+}
+
+export type OriginCheckOptions = {
+  allowedOrigins?: ReadonlySet<string>;
+  localOnly?: boolean;
+  expectedPort?: number;
+};
+
+export function isAllowedOrigin(
+  hostHeader: string,
+  originHeader: string | undefined,
+  options?: OriginCheckOptions,
+): boolean {
+  if (options?.localOnly) {
+    return isAllowedLocalOrigin(hostHeader, originHeader, options.expectedPort);
+  }
+  const parsedHost = parseRequestHost(hostHeader);
+  if (!parsedHost) return false;
+  if (!originHeader) return true;
+  try {
+    const origin = new URL(originHeader);
+    if (origin.protocol !== 'http:' && origin.protocol !== 'https:') return false;
+    const normalizedOrigin = origin.origin.toLowerCase();
+    if (options?.allowedOrigins?.has('*') || options?.allowedOrigins?.has(normalizedOrigin)) {
+      return true;
+    }
+    if (
+      options?.expectedPort !== undefined &&
+      options.expectedPort > 0 &&
+      LOCAL_HOSTNAMES.has(parsedHost.hostname) &&
+      LOCAL_HOSTNAMES.has(origin.hostname.toLowerCase())
+    ) {
+      return origin.port === String(options.expectedPort);
+    }
+    return origin.host.toLowerCase() === parsedHost.host;
   } catch {
     return false;
   }

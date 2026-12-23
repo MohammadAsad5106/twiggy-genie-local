@@ -1,94 +1,98 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import type { AddressInfo } from 'node:net';
 import { chat } from '../../src/agent/agent.js';
 import { Conversation } from '../../src/agent/conversation.js';
 import { SessionStore } from '../../src/agent/session.js';
 import { CommerceService, type Cart, type PlaceResult, type Preview } from '../../src/commerce.js';
+import { createMemoryDatabase } from '../../src/db.js';
 import { GroupOrders } from '../../src/group/group.js';
 import { groupService } from '../../src/group/group-service.js';
 import { createApp } from '../../src/http/server.js';
 
 const TEST_LLM_CONFIG = { key: 'test-key', model: undefined, base: undefined, custom: false };
 
-function setup() {
-  const db = new DatabaseSync(':memory:');
+async function setup() {
+  const db = createMemoryDatabase();
   const service = new CommerceService(db);
   const groups = new GroupOrders(service, db);
   const sessions = new SessionStore();
   const profile = { city: 'Bengaluru', diet: 'veg' as const, allergens: [] };
-  const host = service.register('host@example.test', 'test-password', profile).id;
-  const guest = service.register('guest@example.test', 'test-password', profile).id;
+  const host = (await service.register('host@example.test', 'test-password', profile)).id;
+  const guest = (await service.register('guest@example.test', 'test-password', profile)).id;
   return { db, service, groups, sessions, host, guest };
 }
 
 async function startTestServer() {
-  const instance = createApp({ dbPath: ':memory:' });
+  const instance = createApp({ databaseUrl: ':memory:' });
   await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
   const address = instance.server.address() as AddressInfo;
   return { instance, base: `http://127.0.0.1:${address.port}` };
 }
 
-test('joined participant can search, read menu, edit host cart, and preserves host history', () => {
-  const { db, service, groups, sessions, host, guest } = setup();
+test('joined participant can search, read menu, edit host cart, and preserves host history', async () => {
+  const { db, service, groups, sessions, host, guest } = await setup();
   try {
-    service.setCartItem(host, 'D0001', 1);
-    const preview = service.preview(host);
+    await service.setCartItem(host, 'D0001', 1);
+    const preview = await service.preview(host);
     sessions.recordExternalTurn(host, 'Hi Genie', 'Hello!');
     sessions.touchSession(host).pending = { preview, awaitingSecondConfirmation: false };
 
-    const { token } = groups.create(host);
-    groups.join(token, guest);
-    const shared = groupService(service, groups, guest, hostUid => {
+    const { token } = await groups.create(host);
+    await groups.join(token, guest);
+    const shared = await groupService(service, groups, guest, hostUid => {
       sessions.clearPendingPreview(hostUid);
     });
     assert.equal(shared.groupMode, 'participant');
 
-    const matches = shared.search(guest, { query: 'dosa' });
+    const matches = await shared.search(guest, { query: 'dosa' });
     assert.ok(matches.some(restaurant => restaurant.matching_dishes.some(dish => dish.id === 'D0001')));
-    assert.throws(() => shared.search(guest, { city: 'Mumbai' }), /shared order city/);
+    await assert.rejects(() => shared.search(guest, { city: 'Mumbai' }), /shared order city/);
 
-    const menu = shared.menu(guest, 'R001');
+    const menu = await shared.menu(guest, 'R001');
     assert.equal(menu.restaurant.id, 'R001');
-    assert.throws(() => shared.menu(guest, 'R002'), /unavailable for this shared order/);
+    await assert.rejects(() => shared.menu(guest, 'R002'), /unavailable for this shared order/);
 
-    assert.equal(shared.setCartItem(guest, 'D0001', 2).items[0].qty, 2);
-    assert.equal(service.cart(guest).items.length, 0);
+    assert.equal((await shared.setCartItem(guest, 'D0001', 2)).items[0].qty, 2);
+    assert.equal((await service.cart(guest)).items.length, 0);
     // Host pending preview is invalidated while host chat messages remain intact.
     assert.equal(sessions.peekSession(host)?.pending, undefined);
     assert.equal(sessions.peekSession(host)?.messages.length, 2);
-    assert.throws(() => service.place(host, preview.preview_id, 'approve'), /already used/);
+    await assert.rejects(() => service.place(host, preview.preview_id, 'approve'), /already used/);
 
-    groups.revoke(host);
-    assert.throws(() => shared.cart(guest), /shared order has ended/);
-    assert.throws(() => groups.requireGroupOwner(token), /Invalid or expired/);
+    await groups.revoke(host);
+    await assert.rejects(() => shared.cart(guest), /shared order has ended/);
+    await assert.rejects(() => groups.requireGroupOwner(token), /Invalid or expired/);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
-test('asymmetric host and participant diets/allergens intersect cleanly across search, menu, and cart', () => {
-  const db = new DatabaseSync(':memory:');
+test('asymmetric host and participant diets/allergens intersect cleanly across search, menu, and cart', async () => {
+  const db = createMemoryDatabase();
   const service = new CommerceService(db);
   const groups = new GroupOrders(service, db);
   try {
     // Host is Jain + peanut-allergic; guest is nonveg + dairy-allergic.
-    const host = service.register('jain-host@example.test', 'test-password', {
-      city: 'Bengaluru',
-      diet: 'jain',
-      allergens: ['peanut'],
-    }).id;
-    const guest = service.register('nonveg-guest@example.test', 'test-password', {
-      city: 'Bengaluru',
-      diet: 'nonveg',
-      allergens: ['dairy'],
-    }).id;
-    const { token } = groups.create(host);
-    groups.join(token, guest);
+    const host = (
+      await service.register('jain-host@example.test', 'test-password', {
+        city: 'Bengaluru',
+        diet: 'jain',
+        allergens: ['peanut'],
+      })
+    ).id;
+    const guest = (
+      await service.register('nonveg-guest@example.test', 'test-password', {
+        city: 'Bengaluru',
+        diet: 'nonveg',
+        allergens: ['dairy'],
+      })
+    ).id;
+    const { token } = await groups.create(host);
+    await groups.join(token, guest);
 
-    const results = groups.searchForParticipant(host, guest, { limit: 20 });
+    const results = await groups.searchForParticipant(host, guest, { limit: 20 });
     assert.ok(results.length > 0);
     for (const row of results) {
       for (const dish of row.matching_dishes) {
@@ -100,7 +104,7 @@ test('asymmetric host and participant diets/allergens intersect cleanly across s
     }
 
     // Menu blocks both host-blocked (non-Jain) and guest-blocked (dairy) dishes.
-    const menu = groups.menuForParticipant(host, guest, 'R001');
+    const menu = await groups.menuForParticipant(host, guest, 'R001');
     const nonVegDish = menu.dishes.find(dish => dish.veg_type === 'nonveg');
     const dairyDish = menu.dishes.find(dish => dish.allergens.includes('dairy'));
     if (nonVegDish) assert.ok(nonVegDish.blocked_for_you);
@@ -108,113 +112,112 @@ test('asymmetric host and participant diets/allergens intersect cleanly across s
 
     // Adding a dairy dish fails on guest preferences; adding a non-Jain dish fails on host cart enforcement.
     if (dairyDish) {
-      assert.throws(() => groups.setCartItem(host, guest, dairyDish.id, 1), /unavailable/);
+      await assert.rejects(() => groups.setCartItem(host, guest, dairyDish.id, 1), /unavailable/);
     }
     if (nonVegDish) {
-      assert.throws(() => groups.setCartItem(host, guest, nonVegDish.id, 1), /Jain/);
+      await assert.rejects(() => groups.setCartItem(host, guest, nonVegDish.id, 1), /Jain/);
     }
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('group additions enforce city and quantity bounds', () => {
-  const { db, service, groups, host, guest } = setup();
+test('group additions enforce city and quantity bounds', async () => {
+  const { db, service, groups, host, guest } = await setup();
   try {
-    const { token } = groups.create(host);
-    groups.join(token, guest);
-    assert.throws(() => groups.setCartItem(host, guest, 'D0002', 1), /unavailable/);
-    assert.throws(() => groups.setCartItem(host, guest, 'D0001', -1), /quantity/);
-    service.setProfile(guest, { city: 'Mumbai', diet: 'veg', allergens: [] });
-    assert.throws(() => groups.setCartItem(host, guest, 'D0001', 1), /city/);
+    const { token } = await groups.create(host);
+    await groups.join(token, guest);
+    await assert.rejects(() => groups.setCartItem(host, guest, 'D0002', 1), /unavailable/);
+    await assert.rejects(() => groups.setCartItem(host, guest, 'D0001', -1), /quantity/);
+    await service.setProfile(guest, { city: 'Mumbai', diet: 'veg', allergens: [] });
+    await assert.rejects(() => groups.setCartItem(host, guest, 'D0001', 1), /city/);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('expired links and replacement links invalidate old membership cleanly', () => {
-  const { db, groups, host, guest } = setup();
+test('expired links and replacement links invalidate old membership cleanly', async () => {
+  const { db, groups, host, guest } = await setup();
   try {
-    const oldLink = groups.create(host);
-    groups.join(oldLink.token, guest);
-    const freshLink = groups.create(host);
-    assert.throws(() => groups.requireGroupOwner(oldLink.token), /Invalid or expired/);
-    assert.equal(groups.membership(guest), null);
-    db.prepare('UPDATE group_orders SET expires=0').run();
-    assert.throws(() => groups.requireGroupOwner(freshLink.token), /Invalid or expired/);
+    const oldLink = await groups.create(host);
+    await groups.join(oldLink.token, guest);
+    const freshLink = await groups.create(host);
+    await assert.rejects(() => groups.requireGroupOwner(oldLink.token), /Invalid or expired/);
+    assert.equal(await groups.membership(guest), null);
+    await db.query('UPDATE group_orders SET expires = 0');
+    await assert.rejects(() => groups.requireGroupOwner(freshLink.token), /Invalid or expired/);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('an existing host is not silently joined and may explicitly switch groups', () => {
-  const { db, service, groups, host, guest } = setup();
+test('an existing host is not silently joined and may explicitly switch groups', async () => {
+  const { db, service, groups, host, guest } = await setup();
   try {
-    service.setCartItem(guest, 'D0001', 1);
-    const first = groups.create(host);
-    const second = groups.create(guest);
-    const decision = groups.join(first.token, guest);
+    await service.setCartItem(guest, 'D0001', 1);
+    const first = await groups.create(host);
+    const second = await groups.create(guest);
+    const decision = await groups.join(first.token, guest);
     assert.equal(decision.role, 'switch_required');
-    assert.equal(groups.membership(guest), null);
-    assert.equal(groups.requireGroupOwner(second.token), guest);
+    assert.equal(await groups.membership(guest), null);
+    assert.equal(await groups.requireGroupOwner(second.token), guest);
 
-    const joined = groups.join(first.token, guest, true);
+    const joined = await groups.join(first.token, guest, true);
     assert.equal(joined.role, 'participant');
-    assert.equal(joined.code, groups.groupCode(host));
-    assert.equal(groups.membership(guest)?.owner, host);
-    assert.throws(() => groups.requireGroupOwner(second.token), /Invalid or expired/);
-    assert.equal(service.cart(guest).items[0].qty, 1);
+    assert.equal(joined.code, await groups.groupCode(host));
+    assert.equal((await groups.membership(guest))?.owner, host);
+    await assert.rejects(() => groups.requireGroupOwner(second.token), /Invalid or expired/);
+    assert.equal((await service.cart(guest)).items[0].qty, 1);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('opening your own invite identifies you as host', () => {
-  const { db, groups, host } = setup();
+test('opening your own invite identifies you as host', async () => {
+  const { db, groups, host } = await setup();
   try {
-    const { token } = groups.create(host);
-    assert.equal(groups.join(token, host).role, 'host');
-    assert.equal(groups.membership(host), null);
+    const { token } = await groups.create(host);
+    assert.equal((await groups.join(token, host)).role, 'host');
+    assert.equal(await groups.membership(host), null);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
 test('participant Genie uses shared cart, respects preferences, and cannot check out', async () => {
-  const { db, service, groups, sessions, host, guest } = setup();
+  const { db, service, groups, sessions, host, guest } = await setup();
   try {
-    const { token } = groups.create(host);
-    groups.join(token, guest);
-    const shared = groupService(service, groups, guest, hostUid => {
+    const { token } = await groups.create(host);
+    await groups.join(token, guest);
+    const shared = await groupService(service, groups, guest, hostUid => {
       sessions.clearPendingPreview(hostUid);
     });
     let invoked = false;
-    const conversation = new Conversation((svc, uid, _message, emit) => {
+    const conversation = new Conversation(async (svc, uid, _message, emit) => {
       invoked = true;
-      const result = svc.setCartItem(uid, 'D0001', 2);
+      const result = await svc.setCartItem(uid, 'D0001', 2);
       emit('tool_result', { name: 'add_to_cart', result });
       emit('text', 'Added.');
-      return Promise.resolve();
     }, sessions);
     await conversation.turn(shared, guest, 'add two dosas', () => {});
     assert.equal(invoked, true);
-    assert.equal(service.cart(host).items[0].qty, 2);
-    assert.deepEqual(shared.cart(guest), service.cart(host));
-    assert.equal(service.cart(guest).items.length, 0);
-    assert.throws(() => shared.preview(guest), /Only the host/);
-    assert.throws(() => shared.place(guest, 'fake', 'approve'), /Only the host/);
-    groups.leave(guest);
-    assert.equal(groupService(service, groups, guest).cart(guest).items.length, 0);
+    assert.equal((await service.cart(host)).items[0].qty, 2);
+    assert.deepEqual(await shared.cart(guest), await service.cart(host));
+    assert.equal((await service.cart(guest)).items.length, 0);
+    await assert.rejects(() => shared.preview(guest), /Only the host/);
+    await assert.rejects(() => shared.place(guest, 'fake', 'approve'), /Only the host/);
+    await groups.leave(guest);
+    assert.equal((await (await groupService(service, groups, guest)).cart(guest)).items.length, 0);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
 test('participant agent tool calls update the shared cart', async t => {
-  const { db, service, groups, sessions, host, guest } = setup();
-  const { token } = groups.create(host);
-  groups.join(token, guest);
+  const { db, service, groups, sessions, host, guest } = await setup();
+  const { token } = await groups.create(host);
+  await groups.join(token, guest);
 
   let requests = 0;
   t.mock.method(globalThis, 'fetch', (_url: string, init?: RequestInit) => {
@@ -246,18 +249,18 @@ test('participant agent tool calls update the shared cart', async t => {
       sessions,
     );
     await conversation.turn(
-      groupService(service, groups, guest, hostUid => {
+      await groupService(service, groups, guest, hostUid => {
         sessions.clearPendingPreview(hostUid);
       }),
       guest,
       'add a dosa',
       () => {},
     );
-    assert.equal(service.cart(host).items[0].qty, 1);
-    assert.equal(service.cart(guest).items.length, 0);
+    assert.equal((await service.cart(host)).items[0].qty, 1);
+    assert.equal((await service.cart(guest)).items.length, 0);
   } finally {
     sessions.close();
-    db.close();
+    await db.close();
   }
 });
 
