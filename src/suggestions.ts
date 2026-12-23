@@ -31,7 +31,7 @@ export type WeatherSuggestionsResult = {
   weather: {
     temperature_c: number;
     condition: WeatherCondition;
-    source: 'Open-Meteo';
+    source: 'Open-Meteo' | 'wttr.in';
     location: 'city centre';
   } | null;
   weather_unavailable?: string;
@@ -51,9 +51,14 @@ export type WeatherSuggestionsOptions = {
 
 const DEFAULT_SUGGESTION_LIMIT = 6;
 const WEATHER_CANDIDATE_POOL = 100;
-const WEATHER_TIMEOUT_MS = 4_000;
+const WEATHER_TIMEOUT_MS = 8_000;
+const WEATHER_CACHE_TTL_MS = 10 * 60 * 1_000;
 const OPEN_METEO_HOST = 'api.open-meteo.com';
 const OPEN_METEO_PATH = '/v1/forecast';
+const WTTR_RAIN_CODES = new Set([176, 263, 266, 293, 296, 299, 302, 305, 308, 353, 356, 359, 386, 389]);
+
+type CachedWeather = { snapshot: WeatherSnapshot; expires: number };
+const weatherCache = new Map<string, CachedWeather>();
 
 const PERIOD_KEYWORDS: Record<MealPeriod, RegExp> = {
   breakfast: /\b(idli|dosa|poha|upma|uttapam|paratha)\b/i,
@@ -94,9 +99,38 @@ function weatherKeywordPattern(condition: WeatherCondition): RegExp | undefined 
   return undefined;
 }
 
-type WeatherSnapshot = { temperature: number; condition: WeatherCondition };
+type WeatherSnapshot = { temperature: number; condition: WeatherCondition; source: 'Open-Meteo' | 'wttr.in' };
 
-async function fetchWeatherSnapshot(coordinates: readonly [number, number], fetcher: typeof fetch, weatherApiBase?: string): Promise<WeatherSnapshot> {
+async function fetchWttrFallback(city: string, fetcher: typeof fetch): Promise<WeatherSnapshot> {
+  const url = `https://wttr.in/${encodeURIComponent(city)}?format=j1`;
+  const response = await fetcher(url, { signal: AbortSignal.timeout(WEATHER_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`wttr.in returned HTTP ${response.status}`);
+  const body = (await response.json()) as {
+    current_condition?: Array<{ temp_C?: string; weatherCode?: string }>;
+  };
+  const current = body.current_condition?.[0];
+  const temperature = Number(current?.temp_C);
+  const code = Number(current?.weatherCode);
+  if (!Number.isFinite(temperature) || !Number.isFinite(code)) {
+    throw new Error('wttr.in returned invalid numeric fields');
+  }
+  const condition: WeatherCondition = WTTR_RAIN_CODES.has(code)
+    ? 'rainy'
+    : temperature >= 30
+      ? 'hot'
+      : temperature <= 22
+        ? 'cool'
+        : 'mild';
+  return { temperature, condition, source: 'wttr.in' };
+}
+
+async function fetchWeatherSnapshot(
+  city: string,
+  coordinates: readonly [number, number],
+  fetcher: typeof fetch,
+  weatherApiBase?: string,
+  allowFallback = false,
+): Promise<WeatherSnapshot> {
   const forecastUrl = weatherApiBase
     ? new URL(weatherApiBase)
     : new URL(OPEN_METEO_PATH, `https://${OPEN_METEO_HOST}`);
@@ -104,20 +138,25 @@ async function fetchWeatherSnapshot(coordinates: readonly [number, number], fetc
   forecastUrl.searchParams.set('longitude', String(coordinates[1]));
   forecastUrl.searchParams.set('current', 'temperature_2m,weather_code');
 
-  const response = await fetcher(forecastUrl, { signal: AbortSignal.timeout(WEATHER_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`Weather provider returned HTTP ${response.status}`);
-  const body = (await response.json()) as { current?: { temperature_2m?: number; weather_code?: number } };
-  const temperature = body.current?.temperature_2m;
-  const code = body.current?.weather_code;
-  if (
-    typeof temperature !== 'number' ||
-    !Number.isFinite(temperature) ||
-    typeof code !== 'number' ||
-    !Number.isFinite(code)
-  ) {
-    throw new Error('Weather provider returned invalid numeric fields');
+  try {
+    const response = await fetcher(forecastUrl, { signal: AbortSignal.timeout(WEATHER_TIMEOUT_MS) });
+    if (!response.ok) throw new Error(`Weather provider returned HTTP ${response.status}`);
+    const body = (await response.json()) as { current?: { temperature_2m?: number; weather_code?: number } };
+    const temperature = body.current?.temperature_2m;
+    const code = body.current?.weather_code;
+    if (
+      typeof temperature !== 'number' ||
+      !Number.isFinite(temperature) ||
+      typeof code !== 'number' ||
+      !Number.isFinite(code)
+    ) {
+      throw new Error('Weather provider returned invalid numeric fields');
+    }
+    return { temperature, condition: classifyWeather(temperature, code), source: 'Open-Meteo' };
+  } catch (openMeteoError) {
+    if (!allowFallback) throw openMeteoError;
+    return fetchWttrFallback(city, fetcher);
   }
-  return { temperature, condition: classifyWeather(temperature, code) };
 }
 
 // All supported cities are in India; use their local time rather than the server's timezone.
@@ -174,7 +213,15 @@ export async function weatherSuggestions(service: OrderingService, uid: string, 
     };
   }
   try {
-    const snapshot = await fetchWeatherSnapshot(coordinates, fetcher, opts.weatherApiBase);
+    const useLiveCache = !opts.fetcher && !opts.weatherApiBase;
+    const cached = useLiveCache ? weatherCache.get(city) : undefined;
+    const snapshot =
+      cached && cached.expires > Date.now()
+        ? cached.snapshot
+        : await fetchWeatherSnapshot(city, coordinates, fetcher, opts.weatherApiBase, useLiveCache);
+    if (useLiveCache) {
+      weatherCache.set(city, { snapshot, expires: Date.now() + WEATHER_CACHE_TTL_MS });
+    }
     const pattern = weatherKeywordPattern(snapshot.condition);
     const suggestions = base.suggestions
       .map(item => ({ ...item, weather_match: Boolean(pattern?.test(item.name)) }))
@@ -186,7 +233,7 @@ export async function weatherSuggestions(service: OrderingService, uid: string, 
       weather: {
         temperature_c: snapshot.temperature,
         condition: snapshot.condition,
-        source: 'Open-Meteo',
+        source: snapshot.source,
         location: 'city centre',
       },
     };
