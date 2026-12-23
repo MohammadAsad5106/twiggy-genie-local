@@ -12,6 +12,7 @@ import type { Emit } from '../agent/stream.js';
 import type { Catalog, Profile } from '../catalog.js';
 import { CommerceService, isPlaceResult, isPreview } from '../commerce.js';
 import { createDatabase, type Database } from '../db.js';
+import { seedDemoUsers } from '../demo-users.js';
 import { GroupOrders } from '../group/group.js';
 import { groupService } from '../group/group-service.js';
 import { isMainModule } from '../main-module.js';
@@ -562,7 +563,8 @@ if (isMainModule(import.meta.url)) {
   });
   instance
     .init()
-    .then(() => {
+    .then(async () => {
+      await seedDemoUsers(instance.service, instance.db);
       instance.server.listen(port, host, () => {
         console.log(`Twiggy Genie listening on http://${host}:${port}`);
       });

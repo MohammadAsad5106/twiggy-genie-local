@@ -84,7 +84,28 @@ Create an account (`POST /api/register`) or sign in (`POST /api/login`) to obtai
 
 ### Connecting an MCP Client
 
-Point any Streamable HTTP MCP client (Claude Desktop, Cursor, or MCP Inspector) to `/mcp` with your bearer token:
+1. **Get your Bearer token** by registering a new account (`POST /api/register`) or signing in to an existing / demo account (`POST /api/login`):
+
+```bash
+# Sign in (or use POST /api/register to create a new account)
+curl -X POST http://127.0.0.1:3000/api/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
+# Response: {"token":"<YOUR_TOKEN>","profile":{...}}
+```
+
+PowerShell equivalent:
+
+```powershell
+$res = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3000/api/login `
+  -ContentType "application/json" `
+  -Body '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
+$res.token
+```
+
+*(Logging in rotates the token; any previous token for that account is invalidated. Use the returned token in `Authorization: Bearer <YOUR_TOKEN>` on every REST and `/mcp` request.)*
+
+2. **Point any Streamable HTTP MCP client** (Claude Desktop, Cursor, or MCP Inspector) to `/mcp`:
 
 ```json
 {
@@ -99,6 +120,23 @@ Point any Streamable HTTP MCP client (Claude Desktop, Cursor, or MCP Inspector) 
   }
 }
 ```
+
+Quick check with MCP Inspector:
+
+```bash
+npx @modelcontextprotocol/inspector --cli http://127.0.0.1:3000/mcp \
+  --transport http --header "Authorization: Bearer <YOUR_TOKEN>" --method tools/list
+```
+
+### Seeded Test / Demo Accounts
+
+Three test accounts with historical delivered orders are seeded idempotently on server startup so you can test dietary/allergen filters, MCP auth, and **G2 preference memory ("your usual")** immediately:
+
+| Email | Password | Profile | Seeded Usual Order |
+| --- | --- | --- | --- |
+| `veg-demo@twiggy.test` | `TwiggyDemo123!` | Veg, peanut allergy, budget INR 400, Bengaluru | 1 x Fruit Custard (Large) (INR 223, `D1960`) from Spice Kitchen 79 |
+| `jain-demo@twiggy.test` | `TwiggyDemo123!` | Jain, no allergies, budget INR 500, Mumbai | 1 x Idli Sambar (INR 272, `D0030`) from Dosa Express 2 |
+| `nonveg-demo@twiggy.test` | `TwiggyDemo123!` | Non-veg, no allergies, budget INR 500, Bengaluru | 1 x Chettinad Chicken (INR 286, `D0002`) from Chaat Hub 1 |
 
 ### Approval & Checkout Rules
 - Previews expire after 5 minutes and are invalidated on any cart or profile change.
@@ -126,7 +164,7 @@ npm test        # Unit + HTTP + MCP + voice + group + G2/G3 test suite
 npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/eval-results.json)
 ```
 
-- **Automated test suite**: **100 / 100 tests passing** (`npm run check`, `npm run build`, and `npm test` all green).
+- **Automated test suite**: **101 / 101 tests passing** (`npm run check`, `npm run build`, and `npm test` all green).
 - **Live agent evaluation (`npm run eval`)**: Evaluates all 40 multi-turn intents from `data/intents.json` end to end against a live agent endpoint, recording heuristic `pass` / `fail` / `needs_review` outcomes, detected guardrail violations, tool calls, p50 latency, and token usage in `eval/results/eval-results.json`. See [eval/review-19.md](eval/review-19.md) for the manual audit of `needs_review` cases.
 
 ### Latest 40-Intent Live Evaluation Summary
