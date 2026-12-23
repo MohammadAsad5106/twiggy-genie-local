@@ -199,13 +199,14 @@ AI tools were used extensively throughout the development of Twiggy Genie, prima
 I worked with AI to develop the planning documents for the project. This included defining the system architecture, breaking the requirements into individual components, deciding implementation order, and establishing the responsibilities and interfaces of different modules.
 The plan files served as the reference for subsequent implementation, and I used them to guide the coding agents throughout development.
 
-** Code Generation and Implementation**
+** Code Generation and Implementation **
 
 AI coding agents were responsible for implementing most of the application. This included:
 
 Most implementation code was generated through iterative instructions to the coding agents rather than manually written line by line.
 
-** Debugging and Iterative Development**
+** Debugging and Iterative Development **
+
 My involvement was particularly important when the coding agent encountered errors or started relying on previous conversation context that was no longer relevant. In some instances, this caused it to deviate from the intended implementation sequence or repeat earlier decisions. I intervened by correcting the context, clarifying requirements, redirecting the agent to the relevant planning documents, and ensuring that implementation continued in the intended order.
 
 ### My Contribution
