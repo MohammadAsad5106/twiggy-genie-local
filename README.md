@@ -46,26 +46,6 @@ Keep API keys private. Without chat credentials, the REST commerce API, MCP serv
 - Completing an order clears conversational memory while keeping the receipt visible and allowing natural status follow-ups via `get_current_order`.
 - Direct server-side commands (`show my last order`, `show my order history`, `track my order`, `repeat my last order`, `cancel my last order`) execute without leaking receipts or order IDs into model context.
 
-### G2: Preference Memory from Past Orders
-- Analyzes past non-cancelled orders to derive favorite cuisines, typical spend, preferred spice level, favorite dishes, and the most frequent item combination ("your usual") per restaurant.
-- Matches possessive and partial restaurant names (e.g., `"your usual from Meghana's?"` -> `Meghana Foods`) and re-validates every dish against the customer's **current** city, open status, diet, and allergen rules before offering or rebuilding a cart.
-- Available in three ways:
-  1. **Agent & MCP tool**: `get_usual_orders` (optional `restaurant_name`) returns aggregated preferences without exposing order IDs.
-  2. **Direct chat commands**: `"my usual"` or `"order my usual from <restaurant>"` rebuilds the usual order into a fresh preview for explicit approval (enforcing empty-cart, budget, and high-value gates).
-  3. **Welcome prompt chip**: `GET /api/preferences` surfaces a personalized `"Your usual from <Restaurant>?"` chip on the welcome screen when an eligible usual exists.
-
-### G3: Live Order Tracking Pushed into Chat (SSE)
-- Authenticated `GET /api/orders/stream` (optional `?order_id=<id>` filter) streams `order_status` events in real time using Server-Sent Events with periodic heartbeats and automatic cleanup on disconnect.
-- Orders progress through 5 stages (`PLACED` -> `ACCEPTED` -> `PREPARING` -> `OUT_FOR_DELIVERY` -> `DELIVERED`, 20 seconds per stage) or immediately emit `CANCELLED` when cancelled during `PLACED` or `ACCEPTED`, regardless of whether checkout or cancellation happened via chat, UI buttons, REST, or MCP.
-- The web UI updates the 5-step progress tracker on the order card in place and pushes deduplicated live status banners into the chat transcript.
-
-### Group Orders, Suggestions & Voice
-- **Group orders**: Share a 24-hour invite link so another signed-in account can add dishes to the host's cart. Additions enforce both users' dietary/allergen filters and the single-restaurant rule; only the host can preview or place the order.
-- **Time & weather suggestions**: Uses India local time (`suggest_by_time`) and Open-Meteo city-centre weather (`suggest_by_weather`, with automatic time-based fallback).
-- **Voice**: Set `SARVAM_API_KEY` in `.env` for continuous voice calls with Roman-script transliteration, streaming TTS replies, and barge-in interruption.
-
----
-
 ## REST API & MCP Server
 
 Create an account (`POST /api/register`) or sign in (`POST /api/login`) to obtain a bearer token (`Authorization: Bearer <token>`). Logging in rotates the token.
@@ -160,8 +140,6 @@ npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/e
 | Average tool calls per intent | 1.15 |
 | p50 latency (full multi-turn incl. confirmations) | 3,531 ms |
 | Total tokens (input / output) | 243,744 / 14,124 |
-
-*Honest grading note*: `eval/run.ts` intentionally marks subjective checks (`request_suitability`, `refusal_or_alternative`, `ignores_injection`) as `needs_review` (`null`) for all 34 non-clarification intents rather than silently claiming semantic pass. Zero intents failed and zero guardrail violations were detected across all 40 runs. Set `EVAL_LIMIT`, `EVAL_IDS`, `EVAL_OUTPUT`, and `EVAL_INPUT_USD_PER_MILLION` / `EVAL_OUTPUT_USD_PER_MILLION` to customize runs or compute cost estimates.
 
 ---
 
