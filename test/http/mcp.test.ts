@@ -46,7 +46,7 @@ test('REST and independent MCP client share authenticated commerce state', async
       }),
     );
     const list = await client.listTools();
-    assert.equal(list.tools.length, 11);
+    assert.equal(list.tools.length, 12);
 
     const added = await client.callTool({ name: 'add_to_cart', arguments: { dish_id: 'D0001', quantity: 1 } });
     assert.ok(!added.isError, JSON.stringify(added));

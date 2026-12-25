@@ -316,6 +316,15 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
     }),
   );
 
+  api.post(
+    '/orders/:id/advance',
+    wrap(async (req, res) => {
+      const uid = currentUser(res).id;
+      const snapshot = await ctx.service.advanceOrder(uid, String(req.params.id));
+      res.json(snapshot);
+    }),
+  );
+
   api.put(
     '/profile',
     wrap(async (req, res) => {
