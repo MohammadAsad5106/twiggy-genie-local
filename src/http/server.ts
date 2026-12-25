@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -20,6 +21,7 @@ import { definitions, outputSchemas, runTool, type ToolName } from '../tools.js'
 import { createSarvam, type Sarvam } from '../voice/sarvam.js';
 import { installVoice } from '../voice/voice.js';
 import { OrderStreamManager } from './order-stream.js';
+import { createRateLimiter } from './rate-limit.js';
 import {
   HttpError,
   isAllowedOrigin,
@@ -298,6 +300,28 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
   api.get('/profile', wrap((_req, res) => res.json(currentUser(res).profile)));
 
   api.get(
+    '/keys',
+    wrap(async (_req, res) => {
+      res.json({ keys: await ctx.service.listApiKeys(currentUser(res).id) });
+    }),
+  );
+
+  api.post(
+    '/keys',
+    wrap(async (req, res) => {
+      const name = requireStringField(req.body as Record<string, unknown>, 'name');
+      res.status(201).json(await ctx.service.createApiKey(currentUser(res).id, name));
+    }),
+  );
+
+  api.delete(
+    '/keys/:id',
+    wrap(async (req, res) => {
+      res.json(await ctx.service.revokeApiKey(currentUser(res).id, String(req.params.id)));
+    }),
+  );
+
+  api.get(
     '/preferences',
     wrap(async (req, res) => {
       const uid = currentUser(res).id;
@@ -561,6 +585,35 @@ export function createApp(options?: AppOptions): GenieApp {
     next();
   });
 
+  app.use((req, res, next) => {
+    const requestId = req.get('X-Request-Id') || randomUUID();
+    res.setHeader('X-Request-Id', requestId);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:",
+    );
+    const start = Date.now();
+    res.on('finish', () => {
+      if (process.env.NODE_ENV === 'test' || !req.path.startsWith('/api') && req.path !== '/mcp') return;
+      const uid = (res.locals.user as AuthenticatedUser | undefined)?.id;
+      const uidHash = uid ? createHash('sha256').update(uid).digest('hex').slice(0, 12) : undefined;
+      process.stdout.write(
+        `${JSON.stringify({
+          event: 'http_request',
+          request_id: requestId,
+          method: req.method,
+          path: req.path,
+          status: res.statusCode,
+          duration_ms: Date.now() - start,
+          ...(uidHash ? { uid_hash: uidHash } : {}),
+        })}\n`,
+      );
+    });
+    next();
+  });
+
   app.use(express.json({ limit: '100kb' }));
   app.use(jsonBodyErrorMiddleware);
   app.use((req, res, next) => {
@@ -571,6 +624,13 @@ export function createApp(options?: AppOptions): GenieApp {
     next();
   });
   app.use(express.static(PUBLIC_DIR));
+
+  const authRateLimit = createRateLimiter({ windowMs: 60_000, max: 30, message: 'Too many authentication attempts.' });
+  const chatRateLimit = createRateLimiter({ windowMs: 60_000, max: 40, message: 'Chat rate limit reached.' });
+  const mcpRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, message: 'MCP rate limit reached.' });
+  app.use(['/api/login', '/api/register'], authRateLimit);
+  app.use('/api/chat', chatRateLimit);
+  app.use('/mcp', mcpRateLimit);
 
   registerPublicRoutes(app, ctx);
   const auth = createAuthMiddleware(service);
