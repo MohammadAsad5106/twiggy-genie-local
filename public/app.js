@@ -117,7 +117,9 @@ installFields('#profile-form fieldset', 'p-');
 function profile(prefix = '') {
   const field = name => $('#' + prefix + name).value.trim();
   return {
-    city: field('city'), diet: field('diet'),
+    city: field('city'),
+    address: field('address') || null,
+    diet: field('diet'),
     allergens: field('allergens').split(',').map(x => x.trim().toLowerCase()).filter(Boolean),
     budget: field('budget') ? Number(field('budget')) : null
   };
@@ -135,7 +137,7 @@ function setProfile(data) {
     city.add(previous);
   }
   city.value = knownCity?.value ?? data.city;
-  for (const key of ['diet','allergens','budget']) {
+  for (const key of ['address','diet','allergens','budget']) {
     $('#p-' + key).value = key === 'allergens' ? data.allergens.join(', ') : data[key] ?? '';
   }
   const summary = [$('#p-diet').selectedOptions[0].textContent];
