@@ -1,5 +1,4 @@
 import type { Preview } from '../commerce.js';
-import type { Database } from '../db.js';
 
 const MS_PER_SECOND = 1_000;
 const IDLE_MINUTES = 15;
@@ -55,94 +54,8 @@ export function trimHistory(items: readonly ChatMessage[]): ChatMessage[] {
 // identity so an empty chat cannot silently continue a previous page.
 export class SessionStore {
   private readonly sessions = new Map<string, Session>();
-  private schemaReady: Promise<void> | null = null;
 
-  constructor(
-    private readonly idleMs = IDLE_MS,
-    private readonly db?: Database,
-  ) {}
-
-  init(): Promise<void> {
-    if (!this.db) return Promise.resolve();
-    if (!this.schemaReady) {
-      this.schemaReady = this.db
-        .query(`
-          CREATE TABLE IF NOT EXISTS chat_sessions (
-            user_id TEXT PRIMARY KEY,
-            page TEXT NOT NULL DEFAULT '',
-            payload TEXT NOT NULL,
-            expires BIGINT NOT NULL
-          )
-        `)
-        .then(() => undefined)
-        .catch(error => {
-          this.schemaReady = null;
-          throw error;
-        });
-    }
-    return this.schemaReady;
-  }
-
-  async hydrate(uid: string): Promise<Session | undefined> {
-    const cached = this.peekSession(uid);
-    if (cached || !this.db) return cached;
-    await this.init();
-    const { rows } = await this.db.query<{ page: string; payload: string; expires: number | string }>(
-      'SELECT page, payload, expires FROM chat_sessions WHERE user_id = $1',
-      [uid],
-    );
-    const row = rows[0];
-    if (!row) return undefined;
-    const expires = Number(row.expires);
-    if (expires <= Date.now()) {
-      await this.db.query('DELETE FROM chat_sessions WHERE user_id = $1', [uid]);
-      return undefined;
-    }
-    try {
-      const parsed = JSON.parse(row.payload) as {
-        messages?: ChatMessage[];
-        pending?: PendingPreview;
-        lastOrderId?: string;
-      };
-      const session: Session = {
-        page: row.page ?? '',
-        messages: Array.isArray(parsed.messages) ? parsed.messages : [],
-        pending: parsed.pending,
-        lastOrderId: parsed.lastOrderId,
-        expires,
-      };
-      const remaining = Math.max(1, expires - Date.now());
-      session.timer = setTimeout(() => this.clearSession(uid), remaining).unref();
-      this.sessions.set(uid, session);
-      return session;
-    } catch {
-      return undefined;
-    }
-  }
-
-  async persist(uid: string): Promise<void> {
-    if (!this.db) return;
-    await this.init();
-    const session = this.peekSession(uid);
-    if (!session) {
-      await this.db.query('DELETE FROM chat_sessions WHERE user_id = $1', [uid]);
-      return;
-    }
-    const payload = JSON.stringify({
-      messages: session.messages,
-      ...(session.pending ? { pending: session.pending } : {}),
-      ...(session.lastOrderId ? { lastOrderId: session.lastOrderId } : {}),
-    });
-    await this.db.query(
-      `INSERT INTO chat_sessions (user_id, page, payload, expires)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (user_id) DO UPDATE SET
-         page = EXCLUDED.page,
-         payload = EXCLUDED.payload,
-         expires = EXCLUDED.expires`,
-      [uid, session.page, payload, session.expires],
-    );
-  }
+  constructor(private readonly idleMs = IDLE_MS) {}
 
   peekSession(uid: string): Session | undefined {
     const session = this.sessions.get(uid);
@@ -168,13 +81,6 @@ export class SessionStore {
     const session = this.sessions.get(uid);
     clearTimeout(session?.timer);
     this.sessions.delete(uid);
-    if (this.db) {
-      void this.init()
-        .then(() => this.db?.query('DELETE FROM chat_sessions WHERE user_id = $1', [uid]))
-        .catch(() => {
-          // Best-effort cleanup of persisted session state.
-        });
-    }
   }
 
   clearPendingPreview(uid: string): void {

@@ -31,22 +31,12 @@ test('buildCatalog, normalizeProfile, blockReason, estimateTravelMinutes, and se
 
   const normalized = normalizeProfile({
     city: '  Bengaluru ',
-    address: '  42 Indiranagar 100ft Rd  ',
     diet: 'jain',
     allergens: [' peanut ', ''],
     budget: 500,
   });
   assert.equal(normalized.city, 'Bengaluru');
-  assert.equal(normalized.address, '42 Indiranagar 100ft Rd');
   assert.deepEqual(normalized.allergens, ['peanut']);
-  assert.equal(
-    normalizeProfile({ city: 'Bengaluru', address: '   ', diet: 'veg', allergens: [] }).address,
-    null,
-  );
-  assert.throws(
-    () => validateProfile({ city: 'Bengaluru', address: 'a'.repeat(301), diet: 'veg', allergens: [] }),
-    /Invalid profile/,
-  );
   assert.throws(() => validateProfile(null), /Invalid profile/);
 
   const nonJain = catalog.dishes.find(dish => !dish.jain_friendly);

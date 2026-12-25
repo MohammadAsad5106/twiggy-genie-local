@@ -22,7 +22,6 @@ export type OrderStatus = (typeof ORDER_STATUSES)[number] | 'CANCELLED';
 
 export type Profile = {
   city: string;
-  address?: string | null;
   diet: Diet;
   allergens: string[];
   budget?: number | null;
@@ -91,7 +90,6 @@ export type MenuResult = {
 };
 
 const EARTH_DIAMETER_KM = 12_742;
-const MAX_ADDRESS_LENGTH = 300;
 const DEFAULT_TRAVEL_MINUTES = 20;
 const BASE_TRAVEL_MINUTES = 5;
 const MINUTES_PER_KM = 3;
@@ -186,27 +184,22 @@ function hasValidCoordinates(lat: unknown, lng: unknown): boolean {
 
 export function validateProfile(input: unknown): asserts input is Profile {
   if (!isPlainObject(input)) throw new HttpError(400, 'Invalid profile');
-  const { city, address, diet, allergens, budget, lat, lng } = input;
+  const { city, diet, allergens, budget, lat, lng } = input;
   const validCity = typeof city === 'string' && city.trim().length > 0;
-  const validAddress =
-    address == null || (typeof address === 'string' && address.trim().length <= MAX_ADDRESS_LENGTH);
   const validDiet = typeof diet === 'string' && VALID_DIETS.has(diet);
   const validAllergens = Array.isArray(allergens) && allergens.every(item => typeof item === 'string');
   const validBudget = budget == null || (typeof budget === 'number' && Number.isFinite(budget) && budget > 0);
-  if (!validCity || !validAddress || !validDiet || !validAllergens || !validBudget || !hasValidCoordinates(lat, lng)) {
+  if (!validCity || !validDiet || !validAllergens || !validBudget || !hasValidCoordinates(lat, lng)) {
     throw new HttpError(400, 'Invalid profile');
   }
 }
 
 export function normalizeProfile(input: unknown): Profile {
   validateProfile(input);
-  const normalizedAddress =
-    typeof input.address === 'string' ? input.address.trim() || null : input.address;
   return {
     city: input.city.trim(),
     diet: input.diet,
     allergens: input.allergens.map(item => item.trim()).filter(Boolean),
-    ...(input.address !== undefined ? { address: normalizedAddress } : {}),
     ...(input.budget !== undefined ? { budget: input.budget } : {}),
     ...(input.lat !== undefined ? { lat: input.lat } : {}),
     ...(input.lng !== undefined ? { lng: input.lng } : {}),
@@ -256,43 +249,12 @@ function extractQueryWords(query: string): string[] {
     .filter(word => word.length >= 3 && !STOP_WORDS.has(word));
 }
 
-function isWithinEditDistanceOne(a: string, b: string): boolean {
-  if (a === b) return true;
-  if (Math.abs(a.length - b.length) > 1) return false;
-  let i = 0;
-  let j = 0;
-  let edits = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      i++;
-      j++;
-      continue;
-    }
-    if (++edits > 1) return false;
-    if (a.length > b.length) i++;
-    else if (b.length > a.length) j++;
-    else {
-      i++;
-      j++;
-    }
-  }
-  return edits + (a.length - i) + (b.length - j) <= 1;
-}
-
-function tokenMatchesTarget(word: string, target: string): boolean {
-  if (target.includes(word)) return true;
-  if (word.length < 5) return false;
-  return target
-    .split(/[^a-z]+/)
-    .some(token => token.length >= 4 && isWithinEditDistanceOne(word, token));
-}
-
 function matchesQueryWords(dish: Dish, restaurant: Restaurant, words: string[]): boolean {
   if (!words.length) return true;
   const dishTarget = `${dish.name} ${restaurant.cuisine}`.toLowerCase();
-  if (words.every(word => tokenMatchesTarget(word, dishTarget))) return true;
+  if (words.every(word => dishTarget.includes(word))) return true;
   const restaurantName = restaurant.name.toLowerCase();
-  return words.length > 1 && words.every(word => tokenMatchesTarget(word, restaurantName));
+  return words.length > 1 && words.every(word => restaurantName.includes(word));
 }
 
 function matchesPriceAndSpice(dish: Dish, profile: Profile, filters: SearchQuery, minSpice?: number): boolean {

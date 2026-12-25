@@ -72,7 +72,6 @@
               <p>Tell me what sounds good, or try a suggestion.</p>
               <p id="session-notice" role="status" hidden></p>
               <div class="prompts">
-                <button id="usual-chip" hidden data-prompt="Order my usual."><svg><use href="#star"/></svg><span>Reorder your usual</span><svg><use href="#arrow"/></svg></button>
                 <button data-prompt="Show me a few popular dishes nearby."><svg viewBox="0 0 40 40"><path fill="#ff8b62" d="M6 22a14 14 0 0 0 28 0c0-10-6-13-12-20 0 7-5 10-6 14l-4-7q-6 6-6 13Z"/><path fill="#ffdf74" d="M14 30q0-5 7-12 6 8 6 12a6.5 6.5 0 0 1-13 0Z"/></svg>Popular nearby<svg><use href="#arrow"/></svg></button>
                 <button data-prompt="Find me a meal under ₹300."><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" fill="#ffc841"/><path d="M14 11h13m-13 5h13m-11-5c11 0 11 11 0 11h-1l9 9"/></svg>Under ₹300<svg><use href="#arrow"/></svg></button>
                 <button data-prompt="Suggest something for this time of day that fits my preferences."><svg><use href="#star"/></svg>Good for right now<svg><use href="#arrow"/></svg></button>
@@ -108,7 +107,6 @@
             <p id="group-join-error" class="error" role="status" hidden></p>
             <div id="group-order-status" class="group-order-status" role="status" hidden></div>
             <div id="cart" aria-live="polite"></div>
-            <div id="group-split" class="group-split" hidden></div>
             <p class="error" id="cart-error" role="alert"></p>
             <div id="budget-approval" class="budget-approval" role="status" hidden></div>
             <div id="review" aria-live="polite"></div>
@@ -128,7 +126,6 @@
   </main>
   <template id="fields">
     <label>City<select id="city" required><option>Bengaluru</option><option>Mumbai</option><option>Delhi</option><option>Hyderabad</option><option>Pune</option><option>Chennai</option></select></label>
-    <label>Address<input id="address" placeholder="Optional delivery address" maxlength="300"></label>
     <label>Diet<select id="diet"><option value="nonveg">Non-vegetarian</option><option value="veg">Vegetarian</option><option value="jain">Jain</option><option value="eggetarian">Eggetarian</option></select></label>
     <label>Allergens<input id="allergens" placeholder="Peanut, dairy"></label>
     <label>Budget (₹)<input id="budget" type="number" placeholder="Optional" min="1"></label>

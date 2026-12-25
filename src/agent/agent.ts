@@ -53,7 +53,6 @@ const ALLOWED_AGENT_TOOLS = new Set<ToolName>([
   'get_usual_orders',
   'search_restaurants',
   'get_menu',
-  'find_swap_alternatives',
   'add_to_cart',
   'view_cart',
   'preview_order',

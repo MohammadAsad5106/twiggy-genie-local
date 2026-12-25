@@ -1,4 +1,3 @@
-import { createHash, randomUUID } from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -17,11 +16,10 @@ import { seedDemoUsers } from '../demo-users.js';
 import { GroupOrders } from '../group/group.js';
 import { groupService } from '../group/group-service.js';
 import { isMainModule } from '../main-module.js';
-import { definitions, outputSchemas, runTool, type ToolName } from '../tools.js';
+import { definitions, runTool } from '../tools.js';
 import { createSarvam, type Sarvam } from '../voice/sarvam.js';
 import { installVoice } from '../voice/voice.js';
 import { OrderStreamManager } from './order-stream.js';
-import { createRateLimiter } from './rate-limit.js';
 import {
   HttpError,
   isAllowedOrigin,
@@ -289,7 +287,6 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
         return;
       }
       const pageHeader = req.get('X-Chat-Id');
-      await ctx.sessions.hydrate(uid);
       ctx.sessions.touchSession(uid, pageHeader ? pageHeader : undefined);
       next();
     } catch (error) {
@@ -298,28 +295,6 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
   });
 
   api.get('/profile', wrap((_req, res) => res.json(currentUser(res).profile)));
-
-  api.get(
-    '/keys',
-    wrap(async (_req, res) => {
-      res.json({ keys: await ctx.service.listApiKeys(currentUser(res).id) });
-    }),
-  );
-
-  api.post(
-    '/keys',
-    wrap(async (req, res) => {
-      const name = requireStringField(req.body as Record<string, unknown>, 'name');
-      res.status(201).json(await ctx.service.createApiKey(currentUser(res).id, name));
-    }),
-  );
-
-  api.delete(
-    '/keys/:id',
-    wrap(async (req, res) => {
-      res.json(await ctx.service.revokeApiKey(currentUser(res).id, String(req.params.id)));
-    }),
-  );
 
   api.get(
     '/preferences',
@@ -338,15 +313,6 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
         ? req.query.order_id.trim()
         : undefined;
       await ctx.orderStream.attach(req, res, uid, orderId);
-    }),
-  );
-
-  api.post(
-    '/orders/:id/advance',
-    wrap(async (req, res) => {
-      const uid = currentUser(res).id;
-      const snapshot = await ctx.service.advanceOrder(uid, String(req.params.id));
-      res.json(snapshot);
     }),
   );
 
@@ -369,17 +335,14 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
       const owner = await ctx.groups.activeOwner(uid);
       const activeService = await orderingServiceFor(ctx, uid);
       const shared_role = member ? 'participant' : owner ? 'host' : null;
-      const [cart, group_code, budget_approval, pending_budget_approvals, shared_order, split_bill] =
+      const [cart, group_code, budget_approval, pending_budget_approvals, shared_order] =
         await Promise.all([
           activeService.cart(uid),
           member ? Promise.resolve(member.code) : owner ? ctx.groups.groupCode(owner) : Promise.resolve(null),
           member ? ctx.groups.budgetApprovalForParticipant(uid) : Promise.resolve(null),
           shared_role === 'host' ? ctx.groups.pendingBudgetApprovals(uid) : Promise.resolve([]),
           !shared_role ? ctx.groups.latestPlacedOrderForParticipant(uid) : Promise.resolve(null),
-          Promise.resolve([]),
         ]);
-      const computedSplit =
-        shared_role && owner ? await ctx.groups.splitBill(owner, uid, cart) : split_bill;
       res.json({
         ...cart,
         shared_role,
@@ -387,7 +350,6 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
         budget_approval,
         pending_budget_approvals,
         shared_order,
-        split_bill: computedSplit,
       });
     }),
   );
@@ -449,7 +411,6 @@ async function handleChatRoute(req: Request, res: Response, ctx: AppContext): Pr
         } else if (outcome.placedOrder) {
           await ctx.groups.revoke(uid);
         }
-        await ctx.sessions.persist(uid);
       } catch (error) {
         if (!abort.signal.aborted) {
           emit('error', sanitizeClientError(error, 'chat').message);
@@ -471,18 +432,13 @@ function registerMcpRoutes(app: express.Express, auth: express.RequestHandler, c
     const mcpServer = new McpServer({ name: 'twiggy-genie', version: '1.0.0' });
     const uid = currentUser(res).id;
     for (const [name, def] of Object.entries(definitions)) {
-      const outputSchema = outputSchemas[name as ToolName];
       mcpServer.registerTool(
         name,
-        { description: def.description, inputSchema: def.schema, outputSchema },
+        { description: def.description, inputSchema: def.schema },
         async (args: Record<string, unknown>) => {
           try {
             const output = await executeLockedTool(ctx, uid, name, args);
-            const structuredContent = Array.isArray(output) ? { results: output } : output;
-            return {
-              content: [{ type: 'text' as const, text: JSON.stringify(output) }],
-              structuredContent: structuredContent as Record<string, unknown>,
-            };
+            return { content: [{ type: 'text' as const, text: JSON.stringify(output) }] };
           } catch (error) {
             return {
               isError: true,
@@ -539,7 +495,7 @@ export function createApp(options?: AppOptions): GenieApp {
   const db = opts.db ?? createDatabase(opts.databaseUrl ?? process.env.DATABASE_URL);
   const service = new CommerceService(db, opts.catalog, opts.orderStageStepMs);
   const groups = new GroupOrders(service, db);
-  const sessions = new SessionStore(undefined, db);
+  const sessions = new SessionStore();
   const orderStream = new OrderStreamManager(service, undefined, groups);
   const resolveLlm = opts.llm ?? llmConfig;
   const agentRunner: AgentRunner =
@@ -594,35 +550,6 @@ export function createApp(options?: AppOptions): GenieApp {
     next();
   });
 
-  app.use((req, res, next) => {
-    const requestId = req.get('X-Request-Id') || randomUUID();
-    res.setHeader('X-Request-Id', requestId);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader(
-      'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:",
-    );
-    const start = Date.now();
-    res.on('finish', () => {
-      if (process.env.NODE_ENV === 'test' || !req.path.startsWith('/api') && req.path !== '/mcp') return;
-      const uid = (res.locals.user as AuthenticatedUser | undefined)?.id;
-      const uidHash = uid ? createHash('sha256').update(uid).digest('hex').slice(0, 12) : undefined;
-      process.stdout.write(
-        `${JSON.stringify({
-          event: 'http_request',
-          request_id: requestId,
-          method: req.method,
-          path: req.path,
-          status: res.statusCode,
-          duration_ms: Date.now() - start,
-          ...(uidHash ? { uid_hash: uidHash } : {}),
-        })}\n`,
-      );
-    });
-    next();
-  });
-
   app.use(express.json({ limit: '100kb' }));
   app.use(jsonBodyErrorMiddleware);
   app.use((req, res, next) => {
@@ -633,13 +560,6 @@ export function createApp(options?: AppOptions): GenieApp {
     next();
   });
   app.use(express.static(PUBLIC_DIR));
-
-  const authRateLimit = createRateLimiter({ windowMs: 60_000, max: 30, message: 'Too many authentication attempts.' });
-  const chatRateLimit = createRateLimiter({ windowMs: 60_000, max: 40, message: 'Chat rate limit reached.' });
-  const mcpRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, message: 'MCP rate limit reached.' });
-  app.use(['/api/login', '/api/register'], authRateLimit);
-  app.use('/api/chat', chatRateLimit);
-  app.use('/mcp', mcpRateLimit);
 
   registerPublicRoutes(app, ctx);
   const auth = createAuthMiddleware(service);
@@ -659,7 +579,6 @@ export function createApp(options?: AppOptions): GenieApp {
   const init = async () => {
     await service.init();
     await groups.init();
-    await sessions.init();
   };
 
   const close = async () => {

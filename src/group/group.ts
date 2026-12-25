@@ -59,13 +59,6 @@ export type SharedPlacedOrder = {
   created: number;
 };
 
-export type GroupSplitEntry = {
-  label: string;
-  is_you: boolean;
-  total: number;
-  items: Array<{ dish_id: string; name: string; qty: number; subtotal: number }>;
-};
-
 export type GroupCompletionResult = {
   group_code: string | null;
   participant_ids: string[];
@@ -172,19 +165,10 @@ export class GroupOrders {
         PRIMARY KEY (token_hash, participant_id)
       )
     `);
-    await this.db.query(`
-      CREATE TABLE IF NOT EXISTS group_item_owners (
-        owner_id TEXT NOT NULL,
-        dish_id TEXT NOT NULL,
-        added_by TEXT NOT NULL,
-        PRIMARY KEY (owner_id, dish_id)
-      )
-    `);
   }
 
   private async deleteOwnerGroups(q: Queryable, hostUid: string, now?: number): Promise<void> {
     // ON DELETE CASCADE on group_members(token_hash) removes linked members automatically.
-    await q.query('DELETE FROM group_item_owners WHERE owner_id = $1', [hostUid]);
     if (now !== undefined) {
       await q.query('DELETE FROM group_orders WHERE owner_id = $1 OR expires <= $2', [hostUid, now]);
       return;
@@ -687,10 +671,6 @@ export class GroupOrders {
     let updated: Cart;
     if (quantity === 0) {
       updated = await this.service.setCartItem(hostUid, dishId, 0);
-      await this.db.query('DELETE FROM group_item_owners WHERE owner_id = $1 AND dish_id = $2', [
-        hostUid,
-        dishId,
-      ]);
     } else {
       const participantCheck = await this.service.checkDishForUser(participantUid, dishId);
       if (!participantCheck.restaurant.is_open) {
@@ -703,12 +683,6 @@ export class GroupOrders {
         throw new HttpError(400, `Dish is unavailable for your preferences: ${participantCheck.blockReason}`);
       }
       updated = await this.service.setCartItem(hostUid, dishId, quantity);
-      await this.db.query(
-        `INSERT INTO group_item_owners (owner_id, dish_id, added_by)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (owner_id, dish_id) DO UPDATE SET added_by = EXCLUDED.added_by`,
-        [hostUid, dishId, participantUid],
-      );
     }
     await this.syncBudgetApprovalAfterParticipantEdit(
       hostUid,
@@ -717,38 +691,5 @@ export class GroupOrders {
       quantity > previousQty,
     );
     return updated;
-  }
-
-  async splitBill(hostUid: string, viewerUid: string, cart: Cart): Promise<GroupSplitEntry[]> {
-    await this.init();
-    if (!cart.items.length) return [];
-    const { rows } = await this.db.query<{ dish_id: string; added_by: string }>(
-      'SELECT dish_id, added_by FROM group_item_owners WHERE owner_id = $1',
-      [hostUid],
-    );
-    const owners = new Map(rows.map(row => [row.dish_id, row.added_by]));
-    const guestLabels = new Map<string, string>();
-    const entries = new Map<string, GroupSplitEntry>();
-    for (const item of cart.items) {
-      const actor = owners.get(item.dish_id) ?? hostUid;
-      let label: string;
-      if (actor === viewerUid) {
-        label = 'You';
-      } else if (actor === hostUid) {
-        label = 'Host';
-      } else {
-        if (!guestLabels.has(actor)) guestLabels.set(actor, `Guest ${guestLabels.size + 1}`);
-        label = guestLabels.get(actor)!;
-      }
-      let entry = entries.get(actor);
-      if (!entry) {
-        entry = { label, is_you: actor === viewerUid, total: 0, items: [] };
-        entries.set(actor, entry);
-      }
-      const subtotal = item.price * item.qty;
-      entry.total += subtotal;
-      entry.items.push({ dish_id: item.dish_id, name: item.name, qty: item.qty, subtotal });
-    }
-    return [...entries.values()].sort((a, b) => Number(b.is_you) - Number(a.is_you));
   }
 }
