@@ -4,7 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { chat, DEFAULT_MODEL } from '../agent/agent.js';
+import { chat, DEFAULT_MODEL, redactPreviewId } from '../agent/agent.js';
 import { Conversation, type AgentRunner } from '../agent/conversation.js';
 import { llmConfig, type LlmConfig } from '../agent/llm-config.js';
 import { SessionStore } from '../agent/session.js';
@@ -432,13 +432,17 @@ function registerMcpRoutes(app: express.Express, auth: express.RequestHandler, c
     const mcpServer = new McpServer({ name: 'twiggy-genie', version: '1.0.0' });
     const uid = currentUser(res).id;
     for (const [name, def] of Object.entries(definitions)) {
+      // Never expose place_order over MCP so external clients cannot self-approve orders.
+      if (name === 'place_order') continue;
       mcpServer.registerTool(
         name,
         { description: def.description, inputSchema: def.schema },
         async (args: Record<string, unknown>) => {
           try {
             const output = await executeLockedTool(ctx, uid, name, args);
-            return { content: [{ type: 'text' as const, text: JSON.stringify(output) }] };
+            return {
+              content: [{ type: 'text' as const, text: JSON.stringify(redactPreviewId(name, output)) }],
+            };
           } catch (error) {
             return {
               isError: true,

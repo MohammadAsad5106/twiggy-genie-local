@@ -46,7 +46,8 @@ test('REST and independent MCP client share authenticated commerce state', async
       }),
     );
     const list = await client.listTools();
-    assert.equal(list.tools.length, 11);
+    assert.equal(list.tools.length, 10);
+    assert.ok(!list.tools.some(tool => tool.name === 'place_order'));
 
     const added = await client.callTool({ name: 'add_to_cart', arguments: { dish_id: 'D0001', quantity: 1 } });
     assert.ok(!added.isError, JSON.stringify(added));
@@ -55,6 +56,20 @@ test('REST and independent MCP client share authenticated commerce state', async
       headers: { Authorization: `Bearer ${token}` },
     }).then(r => r.json())) as Cart;
     assert.equal(cart.items[0].dish_id, 'D0001');
+
+    const previewRes = await client.callTool({ name: 'preview_order', arguments: {} });
+    assert.ok(!previewRes.isError, JSON.stringify(previewRes));
+    const previewParts = previewRes.content as Array<{ type: string; text?: string }>;
+    const previewText = previewParts.find(part => part.type === 'text')?.text;
+    assert.ok(previewText);
+    const previewData = JSON.parse(previewText) as Record<string, unknown>;
+    assert.ok(!('preview_id' in previewData));
+
+    const placeRes = await client.callTool({
+      name: 'place_order',
+      arguments: { preview_id: 'fake-id', approval: 'approve' },
+    });
+    assert.equal(placeRes.isError, true);
   } finally {
     await client.close();
     await instance.close();
