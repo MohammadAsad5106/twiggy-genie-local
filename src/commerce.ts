@@ -78,8 +78,27 @@ export type UsualOrderPreview = {
   restaurant_name: string;
 };
 
+export type SwapOptions = {
+  less_spicy?: boolean;
+  cheaper?: boolean;
+  veg_only?: boolean;
+  same_restaurant?: boolean;
+  limit?: number;
+};
+
+export type SwapAlternative = {
+  dish_id: string;
+  name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  price: number;
+  spice_level: number;
+  veg_type: Dish['veg_type'];
+  eta_minutes: number;
+};
+
 export type OrderChangeEvent = {
-  type: 'placed' | 'cancelled';
+  type: 'placed' | 'cancelled' | 'advanced';
   uid: string;
   orderId: string;
 };
@@ -116,6 +135,7 @@ export interface OrderingService {
   repeatLast(uid: string): Promise<Preview>;
   track(uid: string, orderId: string): Promise<TrackedOrder>;
   cancel(uid: string, orderId: string): Promise<TrackedOrder>;
+  findSwapAlternatives?(uid: string, dishId: string, options?: SwapOptions): Promise<SwapAlternative[]>;
 }
 
 export function isPreview(value: unknown): value is Preview {
@@ -792,6 +812,75 @@ export class CommerceService implements OrderingService {
     const row = rows[0];
     if (!row) throw new HttpError(404, 'Order not found');
     return this.toTrackedOrder(row);
+  }
+
+  async findSwapAlternatives(uid: string, dishId: string, options?: SwapOptions): Promise<SwapAlternative[]> {
+    await this.init();
+    const targetDish = this.requireDish(dishId);
+    const profile = await this.profileWith(this.db, uid);
+    const opts = options ?? {};
+    const limit = Math.max(1, Math.min(10, opts.limit ?? 5));
+    const userCity = profile.city.trim().toLowerCase();
+    const candidates: SwapAlternative[] = [];
+
+    for (const restaurant of this.catalog.restaurants) {
+      if (!restaurant.is_open) continue;
+      if (restaurant.city.toLowerCase() !== userCity) continue;
+      if (opts.same_restaurant && restaurant.id !== targetDish.restaurant_id) continue;
+      const travel = estimateTravelMinutes(profile, restaurant);
+      for (const dish of this.catalog.dishesByRestaurant.get(restaurant.id) ?? []) {
+        if (dish.id === targetDish.id) continue;
+        if (blockReason(profile, dish)) continue;
+        if (opts.veg_only && dish.veg_type !== 'veg') continue;
+        if (opts.less_spicy && dish.spice_level >= targetDish.spice_level) continue;
+        if (opts.cheaper && dish.price >= targetDish.price) continue;
+        candidates.push({
+          dish_id: dish.id,
+          name: dish.name,
+          restaurant_id: restaurant.id,
+          restaurant_name: restaurant.name,
+          price: dish.price,
+          spice_level: dish.spice_level,
+          veg_type: dish.veg_type,
+          eta_minutes: dish.prep_minutes + travel,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      const sameA = a.restaurant_id === targetDish.restaurant_id ? 1 : 0;
+      const sameB = b.restaurant_id === targetDish.restaurant_id ? 1 : 0;
+      if (sameA !== sameB) return sameB - sameA;
+      if (opts.less_spicy && a.spice_level !== b.spice_level) return a.spice_level - b.spice_level;
+      if (opts.cheaper && a.price !== b.price) return a.price - b.price;
+      return Math.abs(a.price - targetDish.price) - Math.abs(b.price - targetDish.price);
+    });
+    return candidates.slice(0, limit);
+  }
+
+  async advanceOrder(uid: string, orderId: string): Promise<OrderSnapshot> {
+    await this.init();
+    const { rows } = await this.db.query<OrderRow>(
+      'SELECT id, cart, created, cancelled FROM orders WHERE id = $1 AND user_id = $2',
+      [orderId, uid],
+    );
+    const row = rows[0];
+    if (!row) throw new HttpError(404, 'Order not found');
+    const current = this.toTrackedOrder(row);
+    if (current.status === 'CANCELLED') {
+      throw new HttpError(400, 'Cancelled orders cannot be advanced');
+    }
+    const idx = ORDER_STATUSES.indexOf(current.status);
+    if (idx < ORDER_STATUSES.length - 1) {
+      const nextCreated = Date.now() - (idx + 1) * this.orderStageStepMs - 50;
+      await this.db.query('UPDATE orders SET created = $1 WHERE id = $2 AND user_id = $3', [
+        nextCreated,
+        orderId,
+        uid,
+      ]);
+      this.emitOrderChange({ type: 'advanced', uid, orderId });
+    }
+    return this.orderSnapshot(uid, orderId);
   }
 
   async cancel(uid: string, orderId: string): Promise<TrackedOrder> {

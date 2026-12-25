@@ -6,7 +6,14 @@ import {
   type MenuResult,
   type SearchResult,
 } from './catalog.js';
-import type { Cart, OrderingService, PlaceResult, Preview, TrackedOrder } from './commerce.js';
+import type {
+  Cart,
+  OrderingService,
+  PlaceResult,
+  Preview,
+  SwapAlternative,
+  TrackedOrder,
+} from './commerce.js';
 import { formatZodError, HttpError } from './http/errors.js';
 import type { OrderPreferences } from './preferences.js';
 import {
@@ -182,6 +189,20 @@ export const outputSchemas = {
     dishes: z.array(menuDishSchema),
     allergen_notice: z.string(),
   }),
+  find_swap_alternatives: z.object({
+    results: z.array(
+      z.object({
+        dish_id: z.string(),
+        name: z.string(),
+        restaurant_id: z.string(),
+        restaurant_name: z.string(),
+        price: z.number(),
+        spice_level: z.number(),
+        veg_type: vegTypeSchema,
+        eta_minutes: z.number(),
+      }),
+    ),
+  }),
   add_to_cart: cartSchema,
   view_cart: cartSchema,
   preview_order: previewSchema,
@@ -230,6 +251,18 @@ export const definitions = {
     description: 'Get a restaurant menu with dietary blocks',
     schema: z.object({ restaurant_id: z.string() }),
   },
+  find_swap_alternatives: {
+    description:
+      'Find eligible dietary-safe swap alternatives for a dish (e.g. less spicy, cheaper, veg-only, or same restaurant).',
+    schema: z.object({
+      dish_id: z.string(),
+      less_spicy: z.boolean().optional(),
+      cheaper: z.boolean().optional(),
+      veg_only: z.boolean().optional(),
+      same_restaurant: z.boolean().optional(),
+      limit: z.number().int().min(1).max(10).optional(),
+    }),
+  },
   add_to_cart: {
     description: 'Set absolute dish quantity in the cart; zero removes the dish',
     schema: z.object({
@@ -271,6 +304,7 @@ export type ToolResultMap = {
   get_usual_orders: OrderPreferences;
   search_restaurants: SearchResult[];
   get_menu: MenuResult;
+  find_swap_alternatives: SwapAlternative[];
   add_to_cart: Cart;
   view_cart: Cart;
   preview_order: Preview;
@@ -322,6 +356,19 @@ export async function runTool(service: OrderingService, uid: string, name: strin
     case 'get_menu': {
       const args = parseInput(definitions.get_menu.schema, input);
       return service.menu(uid, args.restaurant_id);
+    }
+    case 'find_swap_alternatives': {
+      const args = parseInput(definitions.find_swap_alternatives.schema, input);
+      if (!service.findSwapAlternatives) {
+        throw new HttpError(400, 'Swap alternatives are unavailable in this mode');
+      }
+      return service.findSwapAlternatives(uid, args.dish_id, {
+        less_spicy: args.less_spicy,
+        cheaper: args.cheaper,
+        veg_only: args.veg_only,
+        same_restaurant: args.same_restaurant,
+        limit: args.limit,
+      });
     }
     case 'add_to_cart': {
       const args = parseInput(definitions.add_to_cart.schema, input);

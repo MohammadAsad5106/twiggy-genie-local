@@ -256,12 +256,43 @@ function extractQueryWords(query: string): string[] {
     .filter(word => word.length >= 3 && !STOP_WORDS.has(word));
 }
 
+function isWithinEditDistanceOne(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++;
+    else if (b.length > a.length) j++;
+    else {
+      i++;
+      j++;
+    }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+
+function tokenMatchesTarget(word: string, target: string): boolean {
+  if (target.includes(word)) return true;
+  if (word.length < 5) return false;
+  return target
+    .split(/[^a-z]+/)
+    .some(token => token.length >= 4 && isWithinEditDistanceOne(word, token));
+}
+
 function matchesQueryWords(dish: Dish, restaurant: Restaurant, words: string[]): boolean {
   if (!words.length) return true;
   const dishTarget = `${dish.name} ${restaurant.cuisine}`.toLowerCase();
-  if (words.every(word => dishTarget.includes(word))) return true;
+  if (words.every(word => tokenMatchesTarget(word, dishTarget))) return true;
   const restaurantName = restaurant.name.toLowerCase();
-  return words.length > 1 && words.every(word => restaurantName.includes(word));
+  return words.length > 1 && words.every(word => tokenMatchesTarget(word, restaurantName));
 }
 
 function matchesPriceAndSpice(dish: Dish, profile: Profile, filters: SearchQuery, minSpice?: number): boolean {

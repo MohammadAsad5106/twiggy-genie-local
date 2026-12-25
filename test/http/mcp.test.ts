@@ -46,7 +46,7 @@ test('REST and independent MCP client share authenticated commerce state', async
       }),
     );
     const list = await client.listTools();
-    assert.equal(list.tools.length, 11);
+    assert.equal(list.tools.length, 12);
     for (const tool of list.tools) {
       assert.ok(tool.outputSchema, `Tool ${tool.name} should expose an outputSchema`);
       assert.equal(tool.outputSchema.type, 'object');
