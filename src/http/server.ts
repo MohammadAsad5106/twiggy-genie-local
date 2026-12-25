@@ -1,10 +1,11 @@
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
 import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { chat, DEFAULT_MODEL, redactPreviewId } from '../agent/agent.js';
+import { chat, DEFAULT_MODEL } from '../agent/agent.js';
 import { Conversation, type AgentRunner } from '../agent/conversation.js';
 import { llmConfig, type LlmConfig } from '../agent/llm-config.js';
 import { SessionStore } from '../agent/session.js';
@@ -427,21 +428,38 @@ async function handleChatRoute(req: Request, res: Response, ctx: AppContext): Pr
   }
 }
 
+const STRICT_YES_PATTERN = /^\s*yes\s*$/i;
+const MCP_PLACE_ORDER_SCHEMA = definitions.place_order.schema.extend({
+  user_reply: z
+    .string()
+    .describe('The customer\u2019s verbatim reply after reviewing the preview. Must be exactly "yes".'),
+});
+const MCP_PLACE_ORDER_DESCRIPTION =
+  'Place an order from a valid, unexpired preview_id returned by preview_order. Stop after preview_order, ask the customer to confirm, and only call this tool if their reply is exactly "yes". If over budget, the first approve accepts the budget exception only; obtain a separate "yes" for order approval. Above \u20b92,000 obtain another separate "yes".';
+
 function registerMcpRoutes(app: express.Express, auth: express.RequestHandler, ctx: AppContext): void {
   app.post('/mcp', auth, async (req, res) => {
     const mcpServer = new McpServer({ name: 'twiggy-genie', version: '1.0.0' });
     const uid = currentUser(res).id;
     for (const [name, def] of Object.entries(definitions)) {
-      // Never expose place_order over MCP so external clients cannot self-approve orders.
-      if (name === 'place_order') continue;
+      const isPlaceOrder = name === 'place_order';
       mcpServer.registerTool(
         name,
-        { description: def.description, inputSchema: def.schema },
+        {
+          description: isPlaceOrder ? MCP_PLACE_ORDER_DESCRIPTION : def.description,
+          inputSchema: isPlaceOrder ? MCP_PLACE_ORDER_SCHEMA : def.schema,
+        },
         async (args: Record<string, unknown>) => {
           try {
+            if (isPlaceOrder) {
+              const userReply = typeof args.user_reply === 'string' ? args.user_reply : '';
+              if (!STRICT_YES_PATTERN.test(userReply)) {
+                throw new HttpError(400, 'Order not placed: customer reply must be exactly "yes".');
+              }
+            }
             const output = await executeLockedTool(ctx, uid, name, args);
             return {
-              content: [{ type: 'text' as const, text: JSON.stringify(redactPreviewId(name, output)) }],
+              content: [{ type: 'text' as const, text: JSON.stringify(output) }],
             };
           } catch (error) {
             return {

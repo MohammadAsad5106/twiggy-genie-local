@@ -193,7 +193,7 @@ function parseToolArgs(raw: string): { args: Record<string, unknown>; parseError
   }
 }
 
-export function redactPreviewId(toolName: string, result: unknown): unknown {
+function redactPreviewId(toolName: string, result: unknown): unknown {
   if (toolName !== 'preview_order' || !isPlainObject(result) || !('preview_id' in result)) {
     return result;
   }
