@@ -287,6 +287,7 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
         return;
       }
       const pageHeader = req.get('X-Chat-Id');
+      await ctx.sessions.hydrate(uid);
       ctx.sessions.touchSession(uid, pageHeader ? pageHeader : undefined);
       next();
     } catch (error) {
@@ -335,14 +336,17 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
       const owner = await ctx.groups.activeOwner(uid);
       const activeService = await orderingServiceFor(ctx, uid);
       const shared_role = member ? 'participant' : owner ? 'host' : null;
-      const [cart, group_code, budget_approval, pending_budget_approvals, shared_order] =
+      const [cart, group_code, budget_approval, pending_budget_approvals, shared_order, split_bill] =
         await Promise.all([
           activeService.cart(uid),
           member ? Promise.resolve(member.code) : owner ? ctx.groups.groupCode(owner) : Promise.resolve(null),
           member ? ctx.groups.budgetApprovalForParticipant(uid) : Promise.resolve(null),
           shared_role === 'host' ? ctx.groups.pendingBudgetApprovals(uid) : Promise.resolve([]),
           !shared_role ? ctx.groups.latestPlacedOrderForParticipant(uid) : Promise.resolve(null),
+          Promise.resolve([]),
         ]);
+      const computedSplit =
+        shared_role && owner ? await ctx.groups.splitBill(owner, uid, cart) : split_bill;
       res.json({
         ...cart,
         shared_role,
@@ -350,6 +354,7 @@ function registerOrderingRoutes(api: Router, ctx: AppContext): void {
         budget_approval,
         pending_budget_approvals,
         shared_order,
+        split_bill: computedSplit,
       });
     }),
   );
@@ -411,6 +416,7 @@ async function handleChatRoute(req: Request, res: Response, ctx: AppContext): Pr
         } else if (outcome.placedOrder) {
           await ctx.groups.revoke(uid);
         }
+        await ctx.sessions.persist(uid);
       } catch (error) {
         if (!abort.signal.aborted) {
           emit('error', sanitizeClientError(error, 'chat').message);
@@ -495,7 +501,7 @@ export function createApp(options?: AppOptions): GenieApp {
   const db = opts.db ?? createDatabase(opts.databaseUrl ?? process.env.DATABASE_URL);
   const service = new CommerceService(db, opts.catalog, opts.orderStageStepMs);
   const groups = new GroupOrders(service, db);
-  const sessions = new SessionStore();
+  const sessions = new SessionStore(undefined, db);
   const orderStream = new OrderStreamManager(service, undefined, groups);
   const resolveLlm = opts.llm ?? llmConfig;
   const agentRunner: AgentRunner =
@@ -579,6 +585,7 @@ export function createApp(options?: AppOptions): GenieApp {
   const init = async () => {
     await service.init();
     await groups.init();
+    await sessions.init();
   };
 
   const close = async () => {

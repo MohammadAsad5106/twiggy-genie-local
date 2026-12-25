@@ -144,11 +144,84 @@ function setProfile(data) {
   $('#summary').textContent = summary.join(' · ');
 }
 
+async function loadUsualChip() {
+  const chip = $('#usual-chip');
+  if (!chip) return;
+  try {
+    const prefs = await api('/api/preferences');
+    const usual = prefs?.usual_orders?.find(entry => entry.available_now);
+    if (!usual) {
+      chip.hidden = true;
+      return;
+    }
+    chip.dataset.prompt = `Order my usual from ${usual.restaurant_name}.`;
+    const label = chip.querySelector('span');
+    if (label) label.textContent = `Usual from ${usual.restaurant_name}`;
+    chip.hidden = false;
+  } catch {
+    chip.hidden = true;
+  }
+}
+
+function renderSplitBill(split) {
+  const box = $('#group-split');
+  if (!box) return;
+  box.replaceChildren();
+  if (!Array.isArray(split) || split.length === 0) {
+    box.hidden = true;
+    return;
+  }
+  box.append(node('strong', 'Split bill'));
+  for (const entry of split) {
+    const line = node('div', undefined, 'group-split-row');
+    line.append(
+      node('span', `${entry.label} (${entry.items.map(i => `${i.qty}x ${i.name}`).join(', ')})`),
+      node('strong', `₹${entry.total}`),
+    );
+    box.append(line);
+  }
+  box.hidden = false;
+}
+
+function renderDishCards(results) {
+  if (!Array.isArray(results) || !results.length) return;
+  const wrap = node('div', undefined, 'dish-cards');
+  let count = 0;
+  for (const restaurant of results) {
+    for (const dish of (restaurant.matching_dishes || []).slice(0, 2)) {
+      if (count >= 3) break;
+      count++;
+      const card = node('div', undefined, 'dish-card');
+      const info = node('div', undefined, 'dish-card-info');
+      const meta = node('small', `${restaurant.name} · ₹${dish.price} · ${dish.eta_minutes}m · Spice ${dish.spice_level}/5`);
+      const badge = node('span', dish.veg_type === 'veg' ? 'VEG' : dish.veg_type === 'egg' ? 'EGG' : 'NON-VEG', `veg-badge veg-${dish.veg_type}`);
+      const title = node('strong');
+      title.append(badge, document.createTextNode(' ' + dish.name));
+      info.append(title, meta);
+      const addBtn = node('button', '+ Add', 'dish-card-add');
+      addBtn.type = 'button';
+      addBtn.onclick = () => cartAction(async () => {
+        await tool('add_to_cart', { dish_id: dish.id, quantity: 1 });
+        addBtn.textContent = 'Added ✓';
+        addBtn.disabled = true;
+      });
+      card.append(info, addBtn);
+      wrap.append(card);
+    }
+    if (count >= 3) break;
+  }
+  if (count > 0) {
+    messages.append(wrap);
+    messages.scrollTop = messages.scrollHeight;
+  }
+}
+
 async function openWorkspace() {
   const data = await api('/api/profile');
   if(groupToken){try{groupJoinState=(await api('/api/group/join','POST',{token:groupToken})).role;}catch(error){groupJoinError=error.message;}}
   await refresh();
   setProfile(data);
+  void loadUsualChip();
   $('#auth').hidden = true;
   $('#workspace').hidden = false;
   $('#password').value = '';
@@ -221,6 +294,7 @@ $('#profile-form').onsubmit = async event => {
     const previousCity = currentProfile.city;
     const data = await api('/api/profile', 'PUT', {...currentProfile, ...profile('p-')});
     setProfile(data);
+  void loadUsualChip();
     review.replaceChildren();
     if (itemCount && previousCity.trim().toLowerCase() !== data.city.trim().toLowerCase()) {
       $('#cart-error').textContent = 'Your cart is from the previous city. Remove its items before ordering in the new city.';
@@ -425,6 +499,7 @@ function renderCart(cart) {
   }
   renderSharedOrderStatus(activeSharedOrder);
   renderBudgetApproval(cart);
+  renderSplitBill(cart.split_bill);
   $('#group-share').hidden=sharedRole==='participant';
   $('#group-leave').hidden=sharedRole!=='participant';
   const signature=JSON.stringify(cart.items);
@@ -736,6 +811,9 @@ $('#chat-form').onsubmit = async event => {
             pending.delete(value.name);
           } else if (value.result?.error) {
             addMessage(value.result.error, 'error');
+          }
+          if (value.name === 'search_restaurants' && Array.isArray(value.result) && value.result.length) {
+            renderDishCards(value.result);
           }
           if (value.name === 'preview_order' && value.result.preview_id) showReview(value.result);
           if (value.name === 'add_to_cart' && !value.result.error) review.replaceChildren();
