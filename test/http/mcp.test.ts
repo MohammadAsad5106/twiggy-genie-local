@@ -47,9 +47,15 @@ test('REST and independent MCP client share authenticated commerce state', async
     );
     const list = await client.listTools();
     assert.equal(list.tools.length, 11);
+    for (const tool of list.tools) {
+      assert.ok(tool.outputSchema, `Tool ${tool.name} should expose an outputSchema`);
+      assert.equal(tool.outputSchema.type, 'object');
+    }
 
     const added = await client.callTool({ name: 'add_to_cart', arguments: { dish_id: 'D0001', quantity: 1 } });
     assert.ok(!added.isError, JSON.stringify(added));
+    assert.ok(added.structuredContent && typeof added.structuredContent === 'object');
+    assert.equal((added.structuredContent as Cart).items[0].dish_id, 'D0001');
 
     const cart = (await fetch(`${base}/api/cart`, {
       headers: { Authorization: `Bearer ${token}` },

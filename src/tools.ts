@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   APPROVALS,
   MAX_ITEM_QUANTITY,
+  ORDER_STATUSES,
   type MenuResult,
   type SearchResult,
 } from './catalog.js';
@@ -14,6 +15,180 @@ import {
   type TimeSuggestionsResult,
   type WeatherSuggestionsResult,
 } from './suggestions.js';
+
+const vegTypeSchema = z.enum(['veg', 'egg', 'nonveg']);
+const orderStatusSchema = z.enum([...ORDER_STATUSES, 'CANCELLED']);
+const mealPeriodSchema = z.enum(['breakfast', 'lunch', 'evening snack', 'dinner', 'late night']);
+
+const publicRestaurantSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  city: z.string(),
+  cuisine: z.string(),
+  lat: z.number(),
+  lng: z.number(),
+  rating: z.number(),
+  is_open: z.boolean(),
+  open_hours: z.string().optional(),
+  price_band: z.number().optional(),
+});
+
+const dishSchema = z.object({
+  id: z.string(),
+  restaurant_id: z.string(),
+  name: z.string(),
+  veg_type: vegTypeSchema,
+  jain_friendly: z.boolean(),
+  allergens: z.array(z.string()),
+  price: z.number(),
+  prep_minutes: z.number(),
+  spice_level: z.number(),
+  rating: z.number().optional(),
+});
+
+const matchingDishSchema = dishSchema.extend({ eta_minutes: z.number() });
+const menuDishSchema = dishSchema.extend({ blocked_for_you: z.string().nullable() });
+
+const searchResultSchema = publicRestaurantSchema.extend({
+  matching_dishes: z.array(matchingDishSchema),
+});
+
+const cartItemSchema = z.object({
+  dish_id: z.string(),
+  name: z.string(),
+  restaurant_id: z.string(),
+  qty: z.number(),
+  price: z.number(),
+});
+
+const cartSchema = z.object({
+  items: z.array(cartItemSchema),
+  total: z.number(),
+  restaurant_id: z.string().nullable(),
+});
+
+const previewSchema = cartSchema.extend({
+  preview_id: z.string(),
+  eta_minutes: z.number(),
+  expires: z.number(),
+  budget: z.number().nullable(),
+  over_budget: z.boolean(),
+  second_confirmation_required: z.boolean(),
+  allergen_notice: z.string(),
+});
+
+const trackedOrderSchema = z.object({
+  order_id: z.string(),
+  status: orderStatusSchema,
+  cart: cartSchema,
+});
+
+const placeResultSchema = z.object({
+  outcome: z.enum(['budget_approved', 'second_confirmation_required', 'placed']),
+  budget_approved: z.boolean().optional(),
+  second_confirmation_required: z.boolean().optional(),
+  message: z.string().optional(),
+  order_id: z.string().optional(),
+  status: z.literal('PLACED').optional(),
+  restaurant_name: z.string().optional(),
+  eta_minutes: z.number().optional(),
+  items: z.array(cartItemSchema).optional(),
+  total: z.number().optional(),
+  restaurant_id: z.string().nullable().optional(),
+});
+
+const timeSuggestionItemSchema = z.object({
+  dish_id: z.string(),
+  name: z.string(),
+  restaurant: z.string(),
+  restaurant_id: z.string(),
+  price: z.number(),
+  eta_minutes: z.number(),
+  rating: z.number(),
+  time_match: z.boolean(),
+});
+
+const timeSuggestionsOutputSchema = z.object({
+  period: mealPeriodSchema,
+  local_time: z.string(),
+  time_zone: z.literal('Asia/Kolkata'),
+  suggestions: z.array(timeSuggestionItemSchema),
+});
+
+const weatherSuggestionsOutputSchema = z.object({
+  period: mealPeriodSchema,
+  local_time: z.string(),
+  time_zone: z.literal('Asia/Kolkata'),
+  suggestions: z.array(timeSuggestionItemSchema.extend({ weather_match: z.boolean().optional() })),
+  weather: z
+    .object({
+      temperature_c: z.number(),
+      condition: z.enum(['rainy', 'hot', 'cool', 'mild']),
+      source: z.enum(['Open-Meteo', 'wttr.in']),
+      location: z.literal('city centre'),
+    })
+    .nullable(),
+  weather_unavailable: z.string().optional(),
+});
+
+const orderPreferencesOutputSchema = z.object({
+  total_orders: z.number(),
+  favorite_cuisines: z.array(z.string()),
+  typical_spend: z.number().nullable(),
+  preferred_spice_level: z.number().nullable(),
+  usual_orders: z.array(
+    z.object({
+      restaurant_id: z.string(),
+      restaurant_name: z.string(),
+      cuisine: z.string(),
+      order_count: z.number(),
+      items: z.array(
+        z.object({
+          dish_id: z.string(),
+          name: z.string(),
+          qty: z.number(),
+          price: z.number(),
+          eligible_now: z.boolean(),
+          blocked_reason: z.string().nullable(),
+        }),
+      ),
+      total: z.number(),
+      available_now: z.boolean(),
+      unavailable_reason: z.string().nullable(),
+      suggestion_prompt: z.string(),
+    }),
+  ),
+  favorite_dishes: z.array(
+    z.object({
+      dish_id: z.string(),
+      name: z.string(),
+      restaurant_id: z.string(),
+      restaurant_name: z.string(),
+      times_ordered: z.number(),
+      typical_qty: z.number(),
+      price: z.number(),
+      eligible_now: z.boolean(),
+    }),
+  ),
+});
+
+export const outputSchemas = {
+  suggest_by_time: timeSuggestionsOutputSchema,
+  suggest_by_weather: weatherSuggestionsOutputSchema,
+  get_usual_orders: orderPreferencesOutputSchema,
+  search_restaurants: z.object({ results: z.array(searchResultSchema) }),
+  get_menu: z.object({
+    restaurant: publicRestaurantSchema,
+    dishes: z.array(menuDishSchema),
+    allergen_notice: z.string(),
+  }),
+  add_to_cart: cartSchema,
+  view_cart: cartSchema,
+  preview_order: previewSchema,
+  place_order: placeResultSchema,
+  track_order: trackedOrderSchema,
+  cancel_order: trackedOrderSchema,
+} as const;
 
 export const definitions = {
   suggest_by_time: {

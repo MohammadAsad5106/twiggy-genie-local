@@ -16,7 +16,7 @@ import { seedDemoUsers } from '../demo-users.js';
 import { GroupOrders } from '../group/group.js';
 import { groupService } from '../group/group-service.js';
 import { isMainModule } from '../main-module.js';
-import { definitions, runTool } from '../tools.js';
+import { definitions, outputSchemas, runTool, type ToolName } from '../tools.js';
 import { createSarvam, type Sarvam } from '../voice/sarvam.js';
 import { installVoice } from '../voice/voice.js';
 import { OrderStreamManager } from './order-stream.js';
@@ -432,13 +432,18 @@ function registerMcpRoutes(app: express.Express, auth: express.RequestHandler, c
     const mcpServer = new McpServer({ name: 'twiggy-genie', version: '1.0.0' });
     const uid = currentUser(res).id;
     for (const [name, def] of Object.entries(definitions)) {
+      const outputSchema = outputSchemas[name as ToolName];
       mcpServer.registerTool(
         name,
-        { description: def.description, inputSchema: def.schema },
+        { description: def.description, inputSchema: def.schema, outputSchema },
         async (args: Record<string, unknown>) => {
           try {
             const output = await executeLockedTool(ctx, uid, name, args);
-            return { content: [{ type: 'text' as const, text: JSON.stringify(output) }] };
+            const structuredContent = Array.isArray(output) ? { results: output } : output;
+            return {
+              content: [{ type: 'text' as const, text: JSON.stringify(output) }],
+              structuredContent: structuredContent as Record<string, unknown>,
+            };
           } catch (error) {
             return {
               isError: true,
