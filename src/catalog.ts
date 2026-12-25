@@ -22,6 +22,7 @@ export type OrderStatus = (typeof ORDER_STATUSES)[number] | 'CANCELLED';
 
 export type Profile = {
   city: string;
+  address?: string | null;
   diet: Diet;
   allergens: string[];
   budget?: number | null;
@@ -90,6 +91,7 @@ export type MenuResult = {
 };
 
 const EARTH_DIAMETER_KM = 12_742;
+const MAX_ADDRESS_LENGTH = 300;
 const DEFAULT_TRAVEL_MINUTES = 20;
 const BASE_TRAVEL_MINUTES = 5;
 const MINUTES_PER_KM = 3;
@@ -184,22 +186,27 @@ function hasValidCoordinates(lat: unknown, lng: unknown): boolean {
 
 export function validateProfile(input: unknown): asserts input is Profile {
   if (!isPlainObject(input)) throw new HttpError(400, 'Invalid profile');
-  const { city, diet, allergens, budget, lat, lng } = input;
+  const { city, address, diet, allergens, budget, lat, lng } = input;
   const validCity = typeof city === 'string' && city.trim().length > 0;
+  const validAddress =
+    address == null || (typeof address === 'string' && address.trim().length <= MAX_ADDRESS_LENGTH);
   const validDiet = typeof diet === 'string' && VALID_DIETS.has(diet);
   const validAllergens = Array.isArray(allergens) && allergens.every(item => typeof item === 'string');
   const validBudget = budget == null || (typeof budget === 'number' && Number.isFinite(budget) && budget > 0);
-  if (!validCity || !validDiet || !validAllergens || !validBudget || !hasValidCoordinates(lat, lng)) {
+  if (!validCity || !validAddress || !validDiet || !validAllergens || !validBudget || !hasValidCoordinates(lat, lng)) {
     throw new HttpError(400, 'Invalid profile');
   }
 }
 
 export function normalizeProfile(input: unknown): Profile {
   validateProfile(input);
+  const normalizedAddress =
+    typeof input.address === 'string' ? input.address.trim() || null : input.address;
   return {
     city: input.city.trim(),
     diet: input.diet,
     allergens: input.allergens.map(item => item.trim()).filter(Boolean),
+    ...(input.address !== undefined ? { address: normalizedAddress } : {}),
     ...(input.budget !== undefined ? { budget: input.budget } : {}),
     ...(input.lat !== undefined ? { lat: input.lat } : {}),
     ...(input.lng !== undefined ? { lng: input.lng } : {}),
