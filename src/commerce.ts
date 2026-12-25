@@ -269,6 +269,15 @@ export class CommerceService implements OrderingService {
         cancelled INTEGER NOT NULL DEFAULT 0
       )
     `);
+    await this.db.query(`
+      CREATE TABLE IF NOT EXISTS api_keys (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        key_hash TEXT UNIQUE NOT NULL,
+        created BIGINT NOT NULL
+      )
+    `);
   }
 
   async close(): Promise<void> {
@@ -368,11 +377,53 @@ export class CommerceService implements OrderingService {
     return { id: row.id, token, profile: parseJson<Profile>(row.profile, 'user profile') };
   }
 
+  async createApiKey(uid: string, name: string): Promise<{ id: string; name: string; key: string; created: number }> {
+    await this.init();
+    const label = name.trim();
+    if (!label || label.length > 64) {
+      throw new HttpError(400, 'API key name must be between 1 and 64 characters');
+    }
+    const id = generateId();
+    const key = `tgk_${generateId()}`;
+    const created = Date.now();
+    await this.db.query(
+      'INSERT INTO api_keys (id, user_id, name, key_hash, created) VALUES ($1, $2, $3, $4, $5)',
+      [id, uid, label, digest(key), created],
+    );
+    return { id, name: label, key, created };
+  }
+
+  async listApiKeys(uid: string): Promise<Array<{ id: string; name: string; created: number }>> {
+    await this.init();
+    const { rows } = await this.db.query<{ id: string; name: string; created: number | string }>(
+      'SELECT id, name, created FROM api_keys WHERE user_id = $1 ORDER BY created DESC',
+      [uid],
+    );
+    return rows.map(row => ({ id: row.id, name: row.name, created: Number(row.created) }));
+  }
+
+  async revokeApiKey(uid: string, keyId: string): Promise<{ revoked: true }> {
+    await this.init();
+    const result = await this.db.query('DELETE FROM api_keys WHERE id = $1 AND user_id = $2', [keyId, uid]);
+    if (!result.rowCount) throw new HttpError(404, 'API key not found');
+    return { revoked: true };
+  }
+
   async authenticateToken(token: string): Promise<{ id: string; profile: Profile }> {
     await this.init();
+    const hashed = digest(token);
+    if (token.startsWith('tgk_')) {
+      const { rows } = await this.db.query<{ id: string; profile: string }>(
+        'SELECT u.id, u.profile FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = $1',
+        [hashed],
+      );
+      const row = rows[0];
+      if (!row) throw new HttpError(401, 'Unauthorized');
+      return { id: row.id, profile: parseJson<Profile>(row.profile, 'user profile') };
+    }
     const { rows } = await this.db.query<{ id: string; profile: string }>(
       'SELECT id, profile FROM users WHERE token = $1',
-      [digest(token)],
+      [hashed],
     );
     const row = rows[0];
     if (!row) throw new HttpError(401, 'Unauthorized');
