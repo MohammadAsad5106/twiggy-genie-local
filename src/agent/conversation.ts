@@ -25,8 +25,7 @@ type TurnPreviewState = {
   assistantText: string;
 };
 
-const YES_PATTERN =
-  /^\s*(?:yes|yep|yeah|confirm|place (?:it|the order)|go ahead|approve|yes please|confirm again|haan|han|haan ji|\u0939\u093e\u0901|\u0939\u093e\u0902|\u091c\u0940 \u0939\u093e\u0901|\u091c\u0940 \u0939\u093e\u0902)[.!\u0964\s]*$/i;
+const YES_PATTERN = /^\s*yes\s*$/i;
 const NO_PATTERN =
   /^\s*(?:no|nope|cancel|cancel (?:it|the order|the review)|do not (?:place|order)|don'?t (?:place|order)|nahi|nahin|\u0928\u0939\u0940\u0902|\u0928\u0939\u0940)[.!\u0964\s]*$/i;
 const OPEN_ORDER_PATTERN =
@@ -46,7 +45,7 @@ function formatConfirmationPrompt(preview: Preview, budgetApproved: boolean, sty
   }
   const basePrompt =
     style === 'full'
-      ? 'Say \u201cyes\u201d or \u201chaan\u201d to order, or say no to cancel.'
+      ? 'Say \u201cyes\u201d to order, or say no to cancel.'
       : 'Say \u201cyes\u201d to place it.';
   return `${basePrompt}${highValueSuffix}`;
 }
