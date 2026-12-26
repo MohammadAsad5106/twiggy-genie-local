@@ -72,18 +72,25 @@ test('high-value chat approval requires a second distinct message', async () => 
   }
 });
 
-test('Hinglish and Hindi confirmations require two separate turns for high-value orders', async () => {
-  const { service, sessions, uid, conversation } = await setup();
-  const rec = createRecorder();
+test('only exact "yes" confirms a pending preview (rejects confirm, haan, yep, etc.)', async () => {
+  const { service, sessions, uid } = await setup();
+  let agentCalls = 0;
+  const conversation = new Conversation(async (_service, _uid, _message, emit) => {
+    agentCalls++;
+    emit('text', 'Please reply "yes" to confirm or "no" to cancel.');
+  }, sessions);
   try {
-    await service.setCartItem(uid, 'D0001', 6);
-    conversation.notePreview(uid, await service.preview(uid));
-    await conversation.turn(service, uid, 'haan', rec.emit);
-    assert.ok(rec.out.some(event => event.type === 'confirmation'));
-    assert.equal((await service.cart(uid)).items.length, 1);
-    await conversation.turn(service, uid, '\u0939\u093e\u0901\u0964', rec.emit);
-    assert.ok(rec.out.some(event => event.type === 'order'));
-    assert.equal((await service.cart(uid)).items.length, 0);
+    await service.setCartItem(uid, 'D0001', 1);
+    for (const nonYes of ['confirm', 'haan', '\u0939\u093e\u0901\u0964', 'yep', 'yes please']) {
+      const rec = createRecorder();
+      const before = agentCalls;
+      conversation.notePreview(uid, await service.preview(uid));
+      await conversation.turn(service, uid, nonYes, rec.emit);
+      assert.equal(agentCalls, before + 1, `Expected "${nonYes}" not to confirm`);
+      assert.ok(!rec.out.some(event => event.type === 'order'), `Order must not be placed for "${nonYes}"`);
+      assert.ok(!rec.out.some(event => event.type === 'confirmation'), `Confirmation must not advance for "${nonYes}"`);
+      assert.equal((await service.cart(uid)).items.length, 1);
+    }
   } finally {
     sessions.close();
     await service.close();

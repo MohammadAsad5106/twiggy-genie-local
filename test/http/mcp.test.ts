@@ -47,6 +47,7 @@ test('REST and independent MCP client share authenticated commerce state', async
     );
     const list = await client.listTools();
     assert.equal(list.tools.length, 11);
+    assert.ok(list.tools.some(tool => tool.name === 'place_order'));
 
     const added = await client.callTool({ name: 'add_to_cart', arguments: { dish_id: 'D0001', quantity: 1 } });
     assert.ok(!added.isError, JSON.stringify(added));
@@ -55,6 +56,39 @@ test('REST and independent MCP client share authenticated commerce state', async
       headers: { Authorization: `Bearer ${token}` },
     }).then(r => r.json())) as Cart;
     assert.equal(cart.items[0].dish_id, 'D0001');
+
+    const previewRes = await client.callTool({ name: 'preview_order', arguments: {} });
+    assert.ok(!previewRes.isError, JSON.stringify(previewRes));
+    const previewParts = previewRes.content as Array<{ type: string; text?: string }>;
+    const previewText = previewParts.find(part => part.type === 'text')?.text;
+    assert.ok(previewText);
+    const previewData = JSON.parse(previewText) as { preview_id?: string };
+    assert.equal(typeof previewData.preview_id, 'string');
+    const previewId = previewData.preview_id!;
+
+    for (const badReply of ['confirm', 'haan', 'yep', 'yes please', '']) {
+      const rejected = await client.callTool({
+        name: 'place_order',
+        arguments: { preview_id: previewId, approval: 'approve', user_reply: badReply },
+      });
+      assert.equal(rejected.isError, true, `Expected rejection for reply "${badReply}"`);
+    }
+
+    const fakePreview = await client.callTool({
+      name: 'place_order',
+      arguments: { preview_id: 'fake-id', approval: 'approve', user_reply: 'yes' },
+    });
+    assert.equal(fakePreview.isError, true);
+
+    const placedRes = await client.callTool({
+      name: 'place_order',
+      arguments: { preview_id: previewId, approval: 'approve', user_reply: 'yes' },
+    });
+    assert.ok(!placedRes.isError, JSON.stringify(placedRes));
+    const placedParts = placedRes.content as Array<{ type: string; text?: string }>;
+    const placedText = placedParts.find(part => part.type === 'text')?.text;
+    assert.ok(placedText);
+    assert.equal((JSON.parse(placedText) as PlaceResult).outcome, 'placed');
   } finally {
     await client.close();
     await instance.close();
