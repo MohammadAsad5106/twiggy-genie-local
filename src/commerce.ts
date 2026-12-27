@@ -350,6 +350,16 @@ export class CommerceService implements OrderingService {
     return { id, token, profile };
   }
 
+  async createEvalToken(rawProfile: unknown): Promise<AuthResult> {
+    const profileInput =
+      isPlainObject(rawProfile) && rawProfile.allergens === undefined
+        ? { ...rawProfile, allergens: [] }
+        : rawProfile;
+    const email = `eval-${generateId()}@twiggy.test`;
+    const password = generateId();
+    return this.register(email, password, profileInput);
+  }
+
   async login(email: string, password: string): Promise<AuthResult> {
     await this.init();
     if (password.length > MAX_PASSWORD_LENGTH) throw new HttpError(401, 'Invalid credentials');

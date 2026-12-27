@@ -195,6 +195,14 @@ function registerPublicRoutes(app: express.Express, ctx: AppContext): void {
       res.json({ token, profile });
     }),
   );
+
+  app.post(
+    '/api/eval/token',
+    wrap(async (req, res) => {
+      const { token, profile } = await ctx.service.createEvalToken(req.body);
+      res.json({ token, profile });
+    }),
+  );
 }
 
 function registerGroupRoutes(api: Router, ctx: AppContext): void {

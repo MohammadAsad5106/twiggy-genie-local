@@ -32,7 +32,7 @@ Twiggy Genie is a full-stack TypeScript food-ordering platform built for the **T
 | **Bonus — Hinglish** | Done | Supported via Sarvam transliterated STT (`mode: 'translit'`), food keyterms, and multilingual LLM responses. |
 | **Bonus — Group orders** | Done | 24-hour shareable group links with synchronized cart, dual-profile dietary/allergen intersection, participant budget approvals, host-only checkout, and shared live SSE tracking. |
 | **Bonus — Time & weather suggestions** | Done | `suggest_by_time` and `suggest_by_weather` (Open-Meteo with timeout, caching, and fallback). |
-| **Contract — `POST /api/eval/token`** | **Pending** | **Not yet implemented.** Use `POST /api/register`, `POST /api/login`, or the seeded demo accounts below to obtain a Bearer token until this endpoint is added. |
+| **Contract — `POST /api/eval/token`** | Done | Creates a fresh isolated user with the supplied JSON profile (`diet`, `allergens`, `city`, `budget`) and returns `{"token": "...", "profile": {...}}` usable as the Bearer token for REST and `/mcp`. |
 
 ---
 
@@ -68,36 +68,27 @@ Chat completions run with `temperature: 0.3` for consistent tool calling and con
 
 ### 1. Obtain a Bearer Token
 
-Register a fresh user with any profile via `POST /api/register`, or sign in to a seeded demo account via `POST /api/login` (logging in rotates the token and invalidates the previous one):
+For automated tests and MCP clients, call **`POST /api/eval/token`** with a JSON profile — it creates a fresh isolated user and returns `{"token": "..."}`:
 
 ```bash
-# Option A: Sign in to a seeded demo account
+# Recommended for automated evaluation / quick MCP testing
+curl -X POST https://twiggy-genie-local.championgreat1.workers.dev/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
+# Response: {"token":"<YOUR_TOKEN>","profile":{...}}
+
+# Or sign in to a seeded demo account
 curl -X POST https://twiggy-genie-local.championgreat1.workers.dev/api/login \
   -H "Content-Type: application/json" \
   -d '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
-
-# Option B: Create a fresh user with a custom profile
-curl -X POST https://twiggy-genie-local.championgreat1.workers.dev/api/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "tester@example.com",
-    "password": "StrongPassword123!",
-    "profile": {
-      "city": "Bengaluru",
-      "diet": "veg",
-      "allergens": ["peanuts"],
-      "budget": 500
-    }
-  }'
-# Response: {"token":"<YOUR_TOKEN>","profile":{...}}
 ```
 
 PowerShell equivalent:
 
 ```powershell
-$res = Invoke-RestMethod -Method Post -Uri https://twiggy-genie-local.championgreat1.workers.dev/api/login `
+$res = Invoke-RestMethod -Method Post -Uri https://twiggy-genie-local.championgreat1.workers.dev/api/eval/token `
   -ContentType "application/json" `
-  -Body '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
+  -Body '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
 $res.token
 ```
 
@@ -143,6 +134,7 @@ npx @modelcontextprotocol/inspector --cli https://twiggy-genie-local.championgre
 | Method & Path | Auth | Description |
 | --- | --- | --- |
 | `GET /api/health` | Public | Database connectivity and model configuration status |
+| `POST /api/eval/token` | Public | Automated test token — creates a fresh isolated user from a JSON profile and returns `{ token, profile }` |
 | `POST /api/register`, `POST /api/login` | Public | Account creation and login (returns Bearer token + profile) |
 | `GET /api/profile`, `PUT /api/profile` | Bearer | Read/update city, diet, allergens, budget, and optional `lat`/`lng` |
 | `GET /api/cart` | Bearer | Current cart (personal or shared group cart) + approval metadata |
@@ -201,7 +193,7 @@ npm run eval          # Live 40-intent agent evaluation harness
 ```
 
 ### Automated Test Suite
-- **Latest run:** `103 / 104` tests passing (`npm run check`, `npm run worker:check`, and `npm run build` all pass with 0 errors).
+- **Latest run:** `104 / 105` tests passing (`npm run check`, `npm run worker:check`, and `npm run build` all pass with 0 errors).
 - **Known test gap:** `test/agent/agent.test.ts:321` still sends `'haan'` instead of exact `'yes'` after the confirmation check was tightened to exact `'yes'` (`88f4ec0`).
 
 ### 40-Intent Live Agent Evaluation (`npm run eval`)

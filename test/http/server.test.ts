@@ -224,3 +224,74 @@ test('server enforces auth, malformed JSON 400, 405 on GET /mcp, reject-preview,
     await instance.close();
   }
 });
+
+test('POST /api/eval/token creates isolated fresh users usable as MCP bearer tokens', async () => {
+  const instance = createApp({ databaseUrl: ':memory:' });
+  await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
+  const port = (instance.server.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const first = await fetch(`${base}/api/eval/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        diet: 'jain',
+        allergens: ['peanuts'],
+        city: 'Bengaluru',
+        budget: 500,
+      }),
+    });
+    assert.equal(first.status, 200);
+    const firstBody = (await first.json()) as { token: string; profile: { diet: string; allergens: string[]; city: string; budget: number } };
+    assert.ok(firstBody.token);
+    assert.deepEqual(firstBody.profile, {
+      diet: 'jain',
+      allergens: ['peanuts'],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+
+    // Omitted allergens defaults to []
+    const second = await fetch(`${base}/api/eval/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diet: 'veg', city: 'Mumbai', budget: 400 }),
+    });
+    assert.equal(second.status, 200);
+    const secondBody = (await second.json()) as { token: string; profile: { allergens: string[] } };
+    assert.ok(secondBody.token);
+    assert.notEqual(secondBody.token, firstBody.token);
+    assert.deepEqual(secondBody.profile.allergens, []);
+
+    // Token works for authenticated /api/profile and /mcp calls
+    const profileRes = await fetch(`${base}/api/profile`, {
+      headers: { Authorization: `Bearer ${firstBody.token}` },
+    });
+    assert.equal(profileRes.status, 200);
+    assert.deepEqual(await profileRes.json(), firstBody.profile);
+
+    const mcpRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${firstBody.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpText = await mcpRes.text();
+    assert.match(mcpText, /search_restaurants/);
+    assert.match(mcpText, /place_order/);
+
+    // Invalid profile returns 400
+    const bad = await fetch(`${base}/api/eval/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diet: 'invalid', city: 'Bengaluru' }),
+    });
+    assert.equal(bad.status, 400);
+  } finally {
+    await instance.close();
+  }
+});
