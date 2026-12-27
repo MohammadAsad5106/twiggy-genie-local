@@ -513,6 +513,13 @@ export class GenieHub extends DurableObject<Env> {
         return jsonResponse({ token, profile }, 200, corsHeaders);
       }
 
+      if (pathname === '/api/eval/token' && method === 'POST') {
+        const body = await readJsonObject(request);
+        const { service } = await this.ensureInitialized();
+        const { token, profile } = await service.createEvalToken(body);
+        return jsonResponse({ token, profile }, 200, corsHeaders);
+      }
+
       // All remaining /api/* and /mcp routes require Bearer auth
       if (!pathname.startsWith('/api/') && pathname !== '/mcp') {
         return jsonResponse({ error: 'Not found' }, 404, corsHeaders);
