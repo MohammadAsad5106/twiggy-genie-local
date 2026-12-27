@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SPEECH_LIMIT } from '../../src/voice/voice.js';
+import { MAX_SPEECH_CHARS } from '../../src/voice/sarvam-protocol.js';
 import { createVoice, decodeSpeechChunk, splitText } from '../../public/voice.js';
 
 const PCM_MAX_INT16 = 32_768;
@@ -97,7 +97,7 @@ class FakeAudioContext {
 test('speech chunks retain decimal prices and stay within the provider limit', () => {
   const text = `The total is \u20b9249.50. ${'Paneer roll. '.repeat(150)}Thank you!`;
   const chunks = splitText(text);
-  assert.ok(chunks.every(chunk => chunk.length <= SPEECH_LIMIT));
+  assert.ok(chunks.every(chunk => chunk.length <= MAX_SPEECH_CHARS));
   assert.equal(chunks.join(' '), text.replace(/\s+/g, ' ').trim());
 });
 

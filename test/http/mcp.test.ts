@@ -1,38 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Profile } from '../../src/catalog.js';
 import type { Cart, PlaceResult, Preview } from '../../src/commerce.js';
-import { createApp } from '../../src/http/server.js';
+import { jsonHeaders, registerAt, startTestServer } from '../support/http.js';
 
-async function startTestServer() {
-  const instance = createApp({ databaseUrl: ':memory:' });
-  await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
-  const address = instance.server.address() as AddressInfo;
-  return { instance, base: `http://127.0.0.1:${address.port}` };
-}
-
-async function registerUser(base: string, email: string, profile: Profile): Promise<string> {
-  const res = await fetch(`${base}/api/register`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: 'test-password', profile }),
-  });
-  assert.equal(res.status, 200);
-  return ((await res.json()) as { token: string }).token;
-}
-
-test('REST and independent MCP client share authenticated commerce state', async () => {
+test('MCP refuses anonymous callers and lists the genie tools', async () => {
   const { instance, base } = await startTestServer();
   const client = new Client({ name: 'test-client', version: '1' });
   try {
-    const token = await registerUser(base, 'mcp-state@example.com', {
-      city: 'Bengaluru',
-      diet: 'veg',
-      allergens: [],
-    });
+    const token = await registerAt(base, 'mcp-state');
     const unauth = await fetch(`${base}/mcp`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -48,8 +26,25 @@ test('REST and independent MCP client share authenticated commerce state', async
     const list = await client.listTools();
     assert.equal(list.tools.length, 11);
     assert.ok(list.tools.some(tool => tool.name === 'place_order'));
+  } finally {
+    await client.close();
+    await instance.close();
+    await instance.db.close();
+  }
+});
 
-    const added = await client.callTool({ name: 'add_to_cart', arguments: { dish_id: 'D0001', quantity: 1 } });
+test('REST and independent MCP client share cart, preview and placement state', async () => {
+  const { instance, base } = await startTestServer();
+  const client = new Client({ name: 'test-client', version: '1' });
+  try {
+    const token = await registerAt(base, 'mcp-state');
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }),
+    );
+
+    const added = await client.callTool({ name: 'set_cart_item', arguments: { dish_id: 'D0001', quantity: 1 } });
     assert.ok(!added.isError, JSON.stringify(added));
 
     const cart = (await fetch(`${base}/api/cart`, {
@@ -92,22 +87,23 @@ test('REST and independent MCP client share authenticated commerce state', async
   } finally {
     await client.close();
     await instance.close();
+    await instance.db.close();
   }
 });
 
 test('web preview accepts chat approval and high-value orders require two turns', async () => {
   const { instance, base } = await startTestServer();
   try {
-    const token = await registerUser(base, 'approval@example.com', {
+    const token = await registerAt(base, 'approval', {
       city: 'Bengaluru',
       diet: 'veg',
       allergens: [],
     });
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
+    const headers = jsonHeaders(token);
     const post = (path: string, body: unknown) =>
       fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
 
-    assert.equal((await post('/api/tools/add_to_cart', { dish_id: 'D0001', quantity: 6 })).status, 200);
+    assert.equal((await post('/api/tools/set_cart_item', { dish_id: 'D0001', quantity: 6 })).status, 200);
     const preview = (await (await post('/api/tools/preview_order', {})).json()) as Preview;
     assert.equal(preview.second_confirmation_required, true);
 
@@ -122,18 +118,19 @@ test('web preview accepts chat approval and high-value orders require two turns'
     assert.equal(cart.items.length, 0);
   } finally {
     await instance.close();
+    await instance.db.close();
   }
 });
 
 test('chat refuses an explicitly requested dish with a saved allergen before any tool call', async () => {
   const { instance, base } = await startTestServer();
   try {
-    const token = await registerUser(base, 'allergy@example.com', {
+    const token = await registerAt(base, 'allergy', {
       city: 'Chennai',
       diet: 'nonveg',
       allergens: ['egg'],
     });
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
+    const headers = jsonHeaders(token);
     const reply = await fetch(`${base}/api/chat`, {
       method: 'POST',
       headers,
@@ -145,6 +142,7 @@ test('chat refuses an explicitly requested dish with a saved allergen before any
     assert.equal(cart.items.length, 0);
   } finally {
     await instance.close();
+    await instance.db.close();
   }
 });
 
@@ -152,7 +150,7 @@ test('MCP never returns restaurant descriptions', async () => {
   const { instance, base } = await startTestServer();
   const client = new Client({ name: 'catalogue-test', version: '1' });
   try {
-    const token = await registerUser(base, 'catalogue@example.com', {
+    const token = await registerAt(base, 'catalogue', {
       city: 'Pune',
       diet: 'nonveg',
       allergens: [],
@@ -183,23 +181,24 @@ test('MCP never returns restaurant descriptions', async () => {
   } finally {
     await client.close();
     await instance.close();
+    await instance.db.close();
   }
 });
 
 test('over-budget API review requires separate budget, order, and high-value approvals', async () => {
   const { instance, base } = await startTestServer();
   try {
-    const token = await registerUser(base, 'budget@example.com', {
+    const token = await registerAt(base, 'budget', {
       city: 'Bengaluru',
       diet: 'veg',
       allergens: [],
       budget: 600,
     });
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
+    const headers = jsonHeaders(token);
     const post = (path: string, body: unknown) =>
       fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
 
-    assert.equal((await post('/api/tools/add_to_cart', { dish_id: 'D0001', quantity: 6 })).status, 200);
+    assert.equal((await post('/api/tools/set_cart_item', { dish_id: 'D0001', quantity: 6 })).status, 200);
     const preview = (await (await post('/api/tools/preview_order', {})).json()) as Preview;
     assert.equal(preview.over_budget, true);
 
@@ -219,5 +218,6 @@ test('over-budget API review requires separate budget, order, and high-value app
     assert.equal(profile.budget, 600);
   } finally {
     await instance.close();
+    await instance.db.close();
   }
 });

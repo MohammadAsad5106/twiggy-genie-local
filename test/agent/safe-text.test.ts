@@ -6,7 +6,7 @@ import {
   findRequestedAllergen,
   qualifyAllergenClaims,
 } from '../../src/agent/safe-text.js';
-import { loadDefaultCatalog } from '../../src/catalog.js';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 
 test('qualifies unsupported allergen-free claims across stream chunks', () => {
   let text = '';

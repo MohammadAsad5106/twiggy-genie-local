@@ -1,1 +1,16 @@
-{"compilerOptions":{"target":"ES2022","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"esModuleInterop":true,"skipLibCheck":true,"noEmit":true,"resolveJsonModule":true},"include":["src/**/*.ts","test/**/*.ts","eval/**/*.ts"],"exclude":["src/worker/**/*.ts"]}
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "eval/**/*.ts", "public/**/*.js"],
+  "exclude": ["src/worker/**/*.ts"]
+}

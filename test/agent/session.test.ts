@@ -1,19 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { AddressInfo } from 'node:net';
 import { chat, type Emit, type StreamEventMap, type StreamEventType } from '../../src/agent/agent.js';
 import { Conversation } from '../../src/agent/conversation.js';
 import { IDLE_MS, SessionStore } from '../../src/agent/session.js';
 import type { Profile } from '../../src/catalog.js';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 import { CommerceService, type Cart, type Preview } from '../../src/commerce.js';
-import { createApp } from '../../src/http/server.js';
+import { jsonHeaders, registerAt, startTestServer } from '../support/http.js';
+import { createMemoryDatabase } from '../support/memory-db.js';
 
 type EventRecord = { type: StreamEventType; value: StreamEventMap[StreamEventType] };
 const EXPECTED_IDLE_MS = 15 * 60 * 1_000;
 const TEST_LLM_CONFIG = { key: 'fake', model: undefined, base: undefined, custom: false };
 
 async function setup() {
-  const service = new CommerceService(':memory:');
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   const sessions = new SessionStore();
   const uid = (
     await service.register('test@example.com', 'password123', {
@@ -27,11 +29,11 @@ async function setup() {
     events.push({ type, value });
   };
   const conversation = new Conversation(() => Promise.reject(new Error('Unexpected model call')), sessions);
-  return { uid, service, sessions, conversation, emit, events };
+  return { db, uid, service, sessions, conversation, emit, events };
 }
 
 test('15 minute idle timeout slides with activity and drops chat and approval together', async t => {
-  const { service, sessions, conversation, uid } = await setup();
+  const { db, service, sessions, conversation, uid } = await setup();
   try {
     await service.setCartItem(uid, 'D0001', 1);
     const preview = await service.preview(uid);
@@ -51,12 +53,12 @@ test('15 minute idle timeout slides with activity and drops chat and approval to
     assert.equal((await service.cart(uid)).items.length, 1);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
 test('switching to a fresh page isolates memory and never clears another account', async () => {
-  const { service, sessions, uid } = await setup();
+  const { db, sessions, uid } = await setup();
   try {
     sessions.touchSession(uid, 'first');
     sessions.recordExternalTurn(uid, 'test', 'reply');
@@ -67,17 +69,28 @@ test('switching to a fresh page isolates memory and never clears another account
     assert.equal(sessions.peekSession('other')?.messages.length, 2);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
-test('checkout clears previous order and vague requests cannot retrieve or rebuild it', async () => {
-  const { service, sessions, uid, conversation, emit, events } = await setup();
+/** Record one external turn, review one dosa and confirm it through the conversation. */
+async function placeThroughConversation(
+  service: CommerceService,
+  uid: string,
+  sessions: SessionStore,
+  conversation: Conversation,
+  emit: Emit,
+): Promise<void> {
+  sessions.recordExternalTurn(uid, 'Mysore Masala Dosa', 'Added.');
+  await service.setCartItem(uid, 'D0001', 1);
+  conversation.notePreview(uid, await service.preview(uid));
+  await conversation.turn(service, uid, 'yes', emit);
+}
+
+test('checkout clears the conversation so a vague request cannot rebuild it', async () => {
+  const { db, service, sessions, uid, conversation, emit, events } = await setup();
   try {
-    sessions.recordExternalTurn(uid, 'Mysore Masala Dosa', 'Added.');
-    await service.setCartItem(uid, 'D0001', 1);
-    conversation.notePreview(uid, await service.preview(uid));
-    await conversation.turn(service, uid, 'yes', emit);
+    await placeThroughConversation(service, uid, sessions, conversation, emit);
     assert.deepEqual(sessions.peekSession(uid)?.messages, []);
     assert.equal(sessions.peekSession(uid)?.pending, undefined);
 
@@ -88,8 +101,18 @@ test('checkout clears previous order and vague requests cannot retrieve or rebui
     await conversation.turn(service, uid, 'Order me something.', emit);
     assert.match(String(events.at(-1)?.value), /What kind/);
     assert.equal((await service.cart(uid)).items.length, 0);
-
     service.recentOrders = originalRecentOrders;
+  } finally {
+    sessions.close();
+    await db.close();
+  }
+});
+
+test('history and repeat last order still work after checkout without leaking dish names', async () => {
+  const { db, service, sessions, uid, conversation, emit, events } = await setup();
+  try {
+    await placeThroughConversation(service, uid, sessions, conversation, emit);
+
     await conversation.turn(service, uid, 'What did I order last time?', emit);
     assert.match(String(events.at(-1)?.value), /Mysore Masala Dosa/);
     assert.doesNotMatch(JSON.stringify(sessions.peekSession(uid)?.messages ?? []), /Dosa/);
@@ -104,12 +127,12 @@ test('checkout clears previous order and vague requests cannot retrieve or rebui
     assert.deepEqual(sessions.peekSession(uid)?.messages, []);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
 test('reorders cannot overwrite a live cart, bypass budgets or skip high-value approval', async () => {
-  const { service, sessions, conversation, uid, emit, events } = await setup();
+  const { db, service, sessions, conversation, uid, emit, events } = await setup();
   try {
     await service.setCartItem(uid, 'D0001', 6);
     const preview = await service.preview(uid);
@@ -138,26 +161,16 @@ test('reorders cannot overwrite a live cart, bypass budgets or skip high-value a
     assert.equal((await service.cart(uid)).items.length, 0);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
 test('authenticated reset revokes approval but keeps cart and profile', async () => {
-  const instance = createApp({ databaseUrl: ':memory:' });
-  await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(instance.server.address() as AddressInfo).port}`;
+  const { instance, base } = await startTestServer();
   try {
     const profile: Profile = { city: 'Bengaluru', diet: 'veg', allergens: [] };
-    const user = (await fetch(`${base}/api/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'reset@example.com', password: 'session-test', profile }),
-    }).then(r => r.json())) as { token: string };
-    const headers = {
-      authorization: `Bearer ${user.token}`,
-      'content-type': 'application/json',
-      'X-Chat-Id': 'test',
-    };
+    const token = await registerAt(base, 'reset', profile);
+    const headers = { ...jsonHeaders(token), 'X-Chat-Id': 'test' };
     const post = (path: string, body?: object) =>
       fetch(`${base}/api/${path}`, { method: 'POST', headers, body: JSON.stringify(body ?? {}) });
 
@@ -165,7 +178,7 @@ test('authenticated reset revokes approval but keeps cart and profile', async ()
       (await fetch(`${base}/api/chat/reset`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status,
       401,
     );
-    await post('tools/add_to_cart', { dish_id: 'D0001', quantity: 1 });
+    await post('tools/set_cart_item', { dish_id: 'D0001', quantity: 1 });
     const preview = (await (await post('tools/preview_order')).json()) as Preview;
     assert.ok(preview.preview_id);
     assert.equal((await post('chat/reset')).status, 200);
@@ -175,11 +188,12 @@ test('authenticated reset revokes approval but keeps cart and profile', async ()
     assert.deepEqual(await fetch(`${base}/api/profile`, { headers }).then(r => r.json()), profile);
   } finally {
     await instance.close();
+    await instance.db.close();
   }
 });
 
 test('model requests after agent checkout contain no previous tools, order IDs or dish names', async t => {
-  const { service, sessions, uid, emit } = await setup();
+  const { db, service, sessions, uid, emit } = await setup();
 
   type MockBody = {
     messages: Array<{ role: string; content: string }>;
@@ -218,12 +232,12 @@ test('model requests after agent checkout contain no previous tools, order IDs o
     assert.ok(!requests[2].tools.some(tool => ['track_order', 'cancel_order'].includes(tool.function.name)));
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
 test('natural status follow-up can retrieve the order placed in this conversation', async t => {
-  const { service, sessions, uid, emit, events } = await setup();
+  const { db, service, sessions, uid, emit, events } = await setup();
 
   let calls = 0;
   let capturedResult: { order_id: string; status: string; cart: Cart } | undefined;
@@ -268,12 +282,12 @@ test('natural status follow-up can retrieve the order placed in this conversatio
     assert.equal(sessions.touchSession(uid, 'new-page').lastOrderId, undefined);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
 test('agent can cancel the current conversation order via cancel_current_order', async t => {
-  const { service, sessions, uid, emit, events } = await setup();
+  const { db, service, sessions, uid, emit, events } = await setup();
 
   let calls = 0;
   let capturedStatus: string | undefined;
@@ -317,6 +331,6 @@ test('agent can cancel the current conversation order via cancel_current_order',
     assert.ok(events.some(event => event.type === 'text' && /cancelled/i.test(String(event.value))));
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });

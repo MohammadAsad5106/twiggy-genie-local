@@ -1,5 +1,3 @@
-import pg from 'pg';
-
 export type QueryResult<T = Record<string, unknown>> = {
   rows: T[];
   rowCount: number | null;
@@ -14,58 +12,70 @@ export interface Database extends Queryable {
   close(): Promise<void>;
 }
 
-function resolveSslConfig(connectionString: string): boolean | { rejectUnauthorized: false } {
-  const envSslMode = process.env.PGSSLMODE?.trim().toLowerCase();
-  if (envSslMode === 'disable') return false;
-  if (envSslMode && envSslMode !== 'prefer') return { rejectUnauthorized: false };
+/** Minimal result shape returned by node-postgres and Neon serverless pools. */
+type DriverResult = { rows: unknown[]; rowCount: number | null };
+
+export interface PoolClientLike {
+  query(sql: string, params?: unknown[]): Promise<DriverResult>;
+  release(): void;
+}
+
+export interface PoolLike {
+  query(sql: string, params?: unknown[]): Promise<DriverResult>;
+  connect(): Promise<PoolClientLike>;
+  end(): Promise<void>;
+}
+
+type DriverQueryable = Pick<PoolLike, 'query'>;
+
+function toQueryable(source: DriverQueryable): Queryable {
+  return {
+    async query<T = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<QueryResult<T>> {
+      const res = await source.query(sql, params ? [...params] : undefined);
+      return { rows: res.rows as T[], rowCount: res.rowCount };
+    },
+  };
+}
+
+/**
+ * Run `work` inside BEGIN/COMMIT on an already-bound queryable and roll back on
+ * failure, preserving the original error when the database has already aborted
+ * the transaction. Shared by every driver adapter, including the test-only
+ * PGlite adapter in test/support/memory-db.ts.
+ */
+export async function runTransaction<T>(tx: Queryable, work: (tx: Queryable) => Promise<T>): Promise<T> {
+  await tx.query('BEGIN');
   try {
-    const parsed = new URL(connectionString);
-    const sslmode = parsed.searchParams.get('sslmode')?.toLowerCase();
-    if (sslmode === 'disable') return false;
-    if (sslmode && sslmode !== 'prefer') return { rejectUnauthorized: false };
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return false;
-    return { rejectUnauthorized: false };
-  } catch {
-    return false;
+    const result = await work(tx);
+    await tx.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await tx.query('ROLLBACK');
+    } catch {
+      // Preserve the original failure when PostgreSQL has already rolled back.
+    }
+    throw error;
   }
 }
 
-export function createPostgresDatabase(connectionString: string): Database {
-  const pool = new pg.Pool({
-    connectionString,
-    ssl: resolveSslConfig(connectionString),
-    max: 10,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 10_000,
-  });
-
+/**
+ * Build a `Database` from any pooled client. Adapters (node-postgres in
+ * src/db-postgres.ts, Neon in src/worker/db.ts) only construct their own pool;
+ * query mapping and the transaction/release skeleton live here.
+ */
+export function createDatabaseFromPool(pool: PoolLike): Database {
+  const queryable = toQueryable(pool);
   return {
-    async query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<QueryResult<T>> {
-      const res = await pool.query(sql, params ? [...params] : undefined);
-      return { rows: res.rows as T[], rowCount: res.rowCount };
-    },
+    query: queryable.query,
 
     async transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> {
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
-        const tx: Queryable = {
-          async query<R = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<QueryResult<R>> {
-            const res = await client.query(sql, params ? [...params] : undefined);
-            return { rows: res.rows as R[], rowCount: res.rowCount };
-          },
-        };
-        const result = await work(tx);
-        await client.query('COMMIT');
-        return result;
-      } catch (error) {
-        try {
-          await client.query('ROLLBACK');
-        } catch {
-          // Preserve the original failure when PostgreSQL has already rolled back.
-        }
-        throw error;
+        return await runTransaction(toQueryable(client), work);
       } finally {
         client.release();
       }
@@ -77,95 +87,3 @@ export function createPostgresDatabase(connectionString: string): Database {
   };
 }
 
-type PGliteLike = {
-  query<T = Record<string, unknown>>(
-    sql: string,
-    params?: unknown[],
-  ): Promise<{ rows: T[]; affectedRows?: number }>;
-  close(): Promise<void>;
-};
-
-export function createMemoryDatabase(): Database {
-  let instancePromise: Promise<PGliteLike> | null = null;
-  let txQueue: Promise<void> = Promise.resolve();
-
-  const getInstance = (): Promise<PGliteLike> => {
-    if (!instancePromise) {
-      instancePromise = import('@electric-sql/pglite').then(({ PGlite }) => new PGlite() as unknown as PGliteLike);
-    }
-    return instancePromise;
-  };
-
-  const runSerialized = async <T>(work: (pg: PGliteLike) => Promise<T>): Promise<T> => {
-    const previous = txQueue;
-    let release!: () => void;
-    txQueue = new Promise<void>(resolve => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      const pg = await getInstance();
-      return await work(pg);
-    } finally {
-      release();
-    }
-  };
-
-  const execQuery = async <T = Record<string, unknown>>(
-    pg: PGliteLike,
-    sql: string,
-    params?: readonly unknown[],
-  ): Promise<QueryResult<T>> => {
-    const res = await pg.query<T>(sql, params ? [...params] : undefined);
-    return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
-  };
-
-  return {
-    query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<QueryResult<T>> {
-      return runSerialized(pg => execQuery<T>(pg, sql, params));
-    },
-
-    transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> {
-      return runSerialized(async pg => {
-        await pg.query('BEGIN');
-        const tx: Queryable = {
-          query: <R = Record<string, unknown>>(sql: string, params?: readonly unknown[]) =>
-            execQuery<R>(pg, sql, params),
-        };
-        try {
-          const result = await work(tx);
-          await pg.query('COMMIT');
-          return result;
-        } catch (error) {
-          try {
-            await pg.query('ROLLBACK');
-          } catch {
-            // Preserve the original failure when PostgreSQL has already rolled back.
-          }
-          throw error;
-        }
-      });
-    },
-
-    async close(): Promise<void> {
-      if (!instancePromise) return;
-      const pg = await instancePromise;
-      await pg.close();
-    },
-  };
-}
-
-export function createDatabase(connectionString?: string): Database {
-  const target = connectionString ?? process.env.DATABASE_URL?.trim();
-  if (!target) {
-    throw new Error('DATABASE_URL is required (set a PostgreSQL connection string, e.g. from Neon).');
-  }
-  if (target === ':memory:') {
-    return createMemoryDatabase();
-  }
-  return createPostgresDatabase(target);
-}
-
-export function runInTransaction<T>(db: Database, work: (tx: Queryable) => Promise<T>): Promise<T> {
-  return db.transaction(work);
-}

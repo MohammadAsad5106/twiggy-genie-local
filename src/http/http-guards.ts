@@ -1,8 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { z } from 'zod';
-import { formatZodError, HttpError, isPlainObject } from './errors.js';
-
-export { formatZodError, HttpError, isPlainObject } from './errors.js';
+import { classifyError, isPlainObject } from '../errors.js';
 
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 
@@ -24,30 +21,70 @@ export function parseLoopbackHost(hostHeader: string): { hostname: string; host:
   return parsed;
 }
 
+/** Normalise one allowed origin: trimmed, lower-cased and without a trailing slash. */
+export function normalizeAllowedOrigin(origin: string): string {
+  return origin.trim().toLowerCase().replace(/\/+$/, '');
+}
+
+/** Normalise a list of allowed origins, dropping entries that end up empty. */
+export function normalizeAllowedOrigins(origins: readonly string[]): Set<string> {
+  return new Set(origins.map(normalizeAllowedOrigin).filter(Boolean));
+}
+
 export function parseAllowedOrigins(raw?: string): Set<string> {
   if (!raw) return new Set();
-  return new Set(
-    raw
-      .split(',')
-      .map(item => item.trim().toLowerCase().replace(/\/+$/, ''))
-      .filter(Boolean),
+  return normalizeAllowedOrigins(raw.split(','));
+}
+
+function parseOrigin(originHeader: string): URL | null {
+  try {
+    return new URL(originHeader);
+  } catch {
+    return null;
+  }
+}
+
+/** Browser origins are http(s) pages; anything else can never be an allowed caller. */
+function isHttpOrigin(origin: URL): boolean {
+  return origin.protocol === 'http:' || origin.protocol === 'https:';
+}
+
+/** True when the caller pinned a positive port to compare against. */
+function hasPinnedPort(expectedPort?: number): boolean {
+  return expectedPort !== undefined && expectedPort > 0;
+}
+
+/** True when this origin uses exactly the pinned listening port. */
+function isPinnedPortOrigin(origin: URL, expectedPort?: number): boolean {
+  if (!hasPinnedPort(expectedPort)) return false;
+  return origin.port === String(expectedPort);
+}
+
+/** True when the request host and the browser origin are both loopback names. */
+function isLoopbackPair(parsedHost: { hostname: string }, origin: URL): boolean {
+  return (
+    LOCAL_HOSTNAMES.has(parsedHost.hostname) &&
+    LOCAL_HOSTNAMES.has(origin.hostname.toLowerCase())
   );
+}
+
+function isListedOrigin(origin: URL, allowedOrigins?: ReadonlySet<string>): boolean {
+  if (!allowedOrigins) return false;
+  return allowedOrigins.has('*') || allowedOrigins.has(origin.origin.toLowerCase());
+}
+
+function isSameHostOrigin(parsedHost: { host: string }, origin: URL): boolean {
+  return origin.host.toLowerCase() === parsedHost.host;
 }
 
 export function isAllowedLocalOrigin(hostHeader: string, originHeader: string | undefined, expectedPort?: number): boolean {
   const parsedHost = parseLoopbackHost(hostHeader);
   if (!parsedHost) return false;
   if (!originHeader) return true;
-  try {
-    const origin = new URL(originHeader);
-    if (!LOCAL_HOSTNAMES.has(origin.hostname)) return false;
-    if (expectedPort !== undefined && expectedPort > 0) {
-      return origin.port === String(expectedPort);
-    }
-    return origin.host.toLowerCase() === parsedHost.host;
-  } catch {
-    return false;
-  }
+  const origin = parseOrigin(originHeader);
+  if (!origin || !LOCAL_HOSTNAMES.has(origin.hostname)) return false;
+  if (hasPinnedPort(expectedPort)) return isPinnedPortOrigin(origin, expectedPort);
+  return isSameHostOrigin(parsedHost, origin);
 }
 
 export type OriginCheckOptions = {
@@ -67,70 +104,19 @@ export function isAllowedOrigin(
   const parsedHost = parseRequestHost(hostHeader);
   if (!parsedHost) return false;
   if (!originHeader) return true;
-  try {
-    const origin = new URL(originHeader);
-    if (origin.protocol !== 'http:' && origin.protocol !== 'https:') return false;
-    const normalizedOrigin = origin.origin.toLowerCase();
-    if (options?.allowedOrigins?.has('*') || options?.allowedOrigins?.has(normalizedOrigin)) {
-      return true;
-    }
-    if (
-      options?.expectedPort !== undefined &&
-      options.expectedPort > 0 &&
-      LOCAL_HOSTNAMES.has(parsedHost.hostname) &&
-      LOCAL_HOSTNAMES.has(origin.hostname.toLowerCase())
-    ) {
-      return origin.port === String(options.expectedPort);
-    }
-    return origin.host.toLowerCase() === parsedHost.host;
-  } catch {
-    return false;
+  const origin = parseOrigin(originHeader);
+  if (!origin || !isHttpOrigin(origin)) return false;
+  if (isListedOrigin(origin, options?.allowedOrigins)) return true;
+  if (isLoopbackPair(parsedHost, origin) && hasPinnedPort(options?.expectedPort)) {
+    return isPinnedPortOrigin(origin, options?.expectedPort);
   }
-}
-
-export class OrderLockCoordinator {
-  private readonly activeUsers = new Set<string>();
-  private readonly activeGroups = new Set<string>();
-
-  isBusy(uid: string, ...groupOwners: Array<string | null | undefined>): boolean {
-    if (this.activeUsers.has(uid) || this.activeGroups.has(uid)) return true;
-    for (const owner of groupOwners) {
-      if (owner && (this.activeGroups.has(owner) || this.activeUsers.has(owner))) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  assertIdle(uid: string, ...groupOwners: Array<string | null | undefined>): void {
-    if (this.isBusy(uid, ...groupOwners)) {
-      throw new HttpError(409, 'A response is already in progress for this order');
-    }
-  }
-
-  async withLock<T>(uid: string, groupOwner: string | null, work: () => Promise<T>): Promise<T> {
-    this.assertIdle(uid, groupOwner);
-    this.activeUsers.add(uid);
-    if (groupOwner) this.activeGroups.add(groupOwner);
-    try {
-      return await work();
-    } finally {
-      this.activeUsers.delete(uid);
-      if (groupOwner) this.activeGroups.delete(groupOwner);
-    }
-  }
+  return isSameHostOrigin(parsedHost, origin);
 }
 
 export function sanitizeClientError(error: unknown, context: string): { status: number; message: string } {
-  if (error instanceof HttpError) {
-    return { status: error.status, message: error.message };
-  }
-  if (error instanceof z.ZodError) {
-    return { status: 400, message: formatZodError(error) };
-  }
-  const detail = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`[${context}] Unexpected error: ${detail}\n`);
-  return { status: 500, message: 'Internal server error' };
+  const { status, message, detail } = classifyError(error);
+  if (detail !== null) process.stderr.write(`[${context}] Unexpected error: ${detail}\n`);
+  return { status, message };
 }
 
 export function sendRouteError(res: Response, error: unknown, context = 'server'): void {

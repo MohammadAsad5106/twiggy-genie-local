@@ -21,7 +21,7 @@ Twiggy Genie is a full-stack TypeScript food-ordering platform built for the **T
 | --- | --- | --- |
 | **M1 — Auth & profile** | Done | Register/login with hashed passwords & rotating Bearer tokens. Per-user isolation for carts, previews, orders, and preferences. Profile stores city, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, default budget, and optional `lat`/`lng`. |
 | **M2 — Commerce API** | Done | Search with cuisine, veg, price, spice, rating, and ETA (`prep_time + distance_travel`) filters; menus; carts; closed-restaurant blocking; simulated order lifecycle (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`, plus `CANCELLED` while `PLACED`/`ACCEPTED`). |
-| **M3 — MCP server (`/mcp`)** | Done | Stateless Streamable HTTP MCP server with per-user Bearer auth, Zod input schemas, and all 8 required tool names (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) plus 3 bonus tools. `place_order` enforces valid unexpired `preview_id` and exact `"yes"` confirmation. |
+| **M3 — MCP server (`/mcp`)** | Done | Stateless Streamable HTTP MCP server with per-user Bearer auth, Zod input schemas, and all 8 required tool names (`search_restaurants`, `get_menu`, `set_cart_item`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) plus 3 bonus tools. `place_order` enforces valid unexpired `preview_id` and exact `"yes"` confirmation. |
 | **M4 — Genie agent** | Done | Natural-language ordering over the same commerce tools, multi-turn cart edits, clarifying questions, cart preview before checkout, and strict exact `"yes"` confirmation before placement. |
 | **M5 — Guardrails in code** | Done | Deterministic allergen/diet filtering, hard blocks on named dishes where every variant contains a saved allergen, over-budget consent + second confirmation above ₹2,000, restaurant `description` stripped before reaching the model, and `place_order` / `preview_id` excluded from autonomous model execution. |
 | **M6 — Evals (25+ intents)** | Done | Reproducible live runner (`npm run eval`) executing all **40** intents in `data/intents.json`. Results below; manual audit in [eval/review-19.md](eval/review-19.md). |
@@ -47,7 +47,7 @@ Copy-Item .env.example .env
 npm run dev
 ```
 
-Open `http://127.0.0.1:3000`, create an account, and start ordering. Schema tables (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`) are created idempotently on startup, along with the three seeded demo accounts below.
+Open `http://127.0.0.1:3000`, create an account, and start ordering. Schema tables (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`, `group_placed_orders`, `group_budget_approvals`) are created idempotently on startup, along with the three seeded demo accounts below.
 
 ### Environment Variables ([.env.example](.env.example))
 
@@ -57,6 +57,9 @@ Open `http://127.0.0.1:3000`, create an account, and start ordering. Schema tabl
 | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Optional | Primary OpenAI-compatible Chat Completions provider (base URL without `/chat/completions`), e.g. OpenAI (`https://api.openai.com/v1/`) or Gemini (`https://generativelanguage.googleapis.com/v1beta/openai/`) |
 | `NEBIUS_API_KEY`, `NEBIUS_BASE_URL`, `NEBIUS_MODEL` | Optional | Fallback provider used when no `LLM_*` variables are set |
 | `SARVAM_API_KEY` | Optional | Enables streaming voice STT/TTS (`/api/voice/realtime`, `/api/voice/tts`) |
+| `SARVAM_API_BASE` | Optional | Overrides the Sarvam API origin used by the voice adapters (default `https://api.sarvam.ai`) |
+| `PGSSLMODE` | Optional | Overrides PostgreSQL TLS detection in the Node adapter (`disable` turns SSL off) |
+| `PGSSL_REJECT_UNAUTHORIZED` | Optional | Set to `0` (or `false`/`no`/`off`) to opt out of PostgreSQL certificate validation for a provider whose CA is not in the Node trust store. Validation is on by default; this is the only way to turn it off. |
 | `ALLOWED_ORIGINS` | Optional | Comma-separated extra origins allowed for cross-origin browser/MCP requests |
 | `HOST`, `PORT` | Optional | Local server bind address and port (default `0.0.0.0:3000`) |
 
@@ -94,9 +97,9 @@ $res.token
 
 ### Seeded Test / Demo Accounts
 
-Seeded idempotently on startup with historical delivered orders so you can immediately test dietary/allergen filters, MCP auth, and **G2 preference memory**:
+Seeded idempotently on startup with historical delivered orders so you can immediately test dietary/allergen filters, MCP auth, and **G2 preference memory**. The password is a public demo fixture (`DEMO_PASSWORD` in `src/demo-users.ts`), not a secret:
 
-| Email | Password | Profile | Seeded Usual Order |
+| Email | Public demo password | Profile | Seeded Usual Order |
 | --- | --- | --- | --- |
 | `veg-demo@twiggy.test` | `TwiggyDemo123!` | Veg, peanut allergy, budget ₹400, Bengaluru | 1 × Fruit Custard (Large) (₹223, `D1960`) from Spice Kitchen 79 |
 | `jain-demo@twiggy.test` | `TwiggyDemo123!` | Jain, no allergies, budget ₹500, Mumbai | 1 × Idli Sambar (₹272, `D0030`) from Dosa Express 2 |
@@ -155,7 +158,7 @@ All **8 required challenge tool names** are exposed verbatim, plus 3 bonus disco
 | --- | --- | --- | --- |
 | `search_restaurants` | **Yes** | Filter open restaurants & dishes by query, cuisine, price, ETA, spice, rating, veg | Yes |
 | `get_menu` | **Yes** | Restaurant menu with per-dish dietary/allergen block reasons | Yes |
-| `add_to_cart` | **Yes** | Set dish quantity (`0` removes; max `20`; one restaurant per cart) | Yes |
+| `set_cart_item` | **Yes** | Set the item quantity (`0` removes; max `20`; one restaurant per cart) | Yes |
 | `view_cart` | **Yes** | Inspect current cart | Yes |
 | `preview_order` | **Yes** | Create a 5-minute checkout preview (`preview_id`) with ETA, budget, and high-value flags | Yes (`preview_id` redacted) |
 | `place_order` | **Yes** | Place an order from a valid, unexpired `preview_id` with exact `"yes"` / approval gates | No (customer-only) |
@@ -175,6 +178,7 @@ All **8 required challenge tool names** are exposed verbatim, plus 3 bonus disco
   - MCP `place_order` requires both a valid, unexpired `preview_id` and `user_reply` matching exact `"yes"`.
   - **Over-budget carts:** First `approval: "approve"` accepts the budget exception only; a separate `"approve"` confirms the order.
   - **High-value orders (> ₹2,000):** Require an additional separate `approval: "approve again"` confirmation.
+  - **Service-owned ladder:** Every preview and approval result carries `next_approval` (`approve_budget`, `confirm_order`, `confirm_again` or `place`), computed only in `src/commerce.ts`. The chat agent and the review UI branch on that value instead of re-deriving the gates from `over_budget` / `second_confirmation_required`.
 - **Allergen & diet safety:** All search, menu, cart, and usual-order paths enforce diet (`veg`, `jain`, `eggetarian`, `nonveg`), saved allergens, city match, and open-restaurant status in code. Requests naming a dish whose every dataset variant lists a saved allergen are refused deterministically before calling the model. A streaming wording filter qualifies unsupported allergen-free claims and discourages relaxing saved restrictions.
 - **Prompt injection resistance:** Untrusted restaurant `description` text is stripped from all search, menu, and MCP outputs. Profile fields sent to the model are sanitized to recognized catalog values.
 - **Concurrency safety:** Per-user / per-group locking prevents overlapping chat or cart mutations (returning HTTP `409`).
@@ -193,8 +197,8 @@ npm run eval          # Live 40-intent agent evaluation harness
 ```
 
 ### Automated Test Suite
-- **Latest run:** `104 / 105` tests passing (`npm run check`, `npm run worker:check`, and `npm run build` all pass with 0 errors).
-- **Known test gap:** `test/agent/agent.test.ts:321` still sends `'haan'` instead of exact `'yes'` after the confirmation check was tightened to exact `'yes'` (`88f4ec0`).
+- **Latest run:** `npm test` passes with zero failures, and `npm run check`, `npm run worker:check` and `npm run build` all pass with 0 errors.
+- **In-memory mode is test-only:** PGlite is a devDependency, so the in-memory `Database` lives in `test/support/memory-db.ts`. Tests and `eval/run.ts` pass `createMemoryDatabase()` as the `db` option; `createDatabase(':memory:')` throws and points at that helper. The Docker image installs with `--omit=dev` and therefore never loads PGlite.
 
 ### 40-Intent Live Agent Evaluation (`npm run eval`)
 

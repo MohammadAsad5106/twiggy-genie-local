@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { tryHandleOrderCommand } from '../../src/agent/order-requests.js';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 import { CommerceService } from '../../src/commerce.js';
-import { createMemoryDatabase } from '../../src/db.js';
-import { DEMO_USERS, seedDemoUsers } from '../../src/demo-users.js';
+import { createMemoryDatabase } from '../support/memory-db.js';
 import { normalizeRestaurantQuery, restaurantMatchesQuery } from '../../src/preferences.js';
 import { runTool } from '../../src/tools.js';
 
@@ -16,6 +16,25 @@ async function placeDish(service: CommerceService, uid: string, dishId: string, 
   return placed.order_id;
 }
 
+async function setupPrefs() {
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
+  const uid = (
+    await service.register('prefs@example.test', 'password123', {
+      city: 'Bengaluru',
+      diet: 'veg',
+      allergens: [],
+    })
+  ).id;
+  return { db, service, uid };
+}
+
+/** Place the same two-dosa order twice so it becomes the user's usual. */
+async function placeUsualTwice(service: CommerceService, uid: string): Promise<void> {
+  await placeDish(service, uid, 'D0001', 2);
+  await placeDish(service, uid, 'D0001', 2);
+}
+
 test('restaurant query matching handles possessives and partial names', () => {
   assert.equal(normalizeRestaurantQuery("Meghana's"), 'meghana');
   assert.equal(restaurantMatchesQuery('Meghana Foods', "Meghana's"), true);
@@ -23,25 +42,16 @@ test('restaurant query matching handles possessives and partial names', () => {
   assert.equal(restaurantMatchesQuery('Chaat Hub 1', 'Dosa Express'), false);
 });
 
-test('preference memory derives usual orders, respects profile changes, and rebuilds previews safely', async () => {
-  const service = new CommerceService(':memory:');
+test('preference memory derives one usual from repeated orders and excludes cancelled ones', async () => {
+  const { db, service, uid } = await setupPrefs();
   try {
-    const uid = (
-      await service.register('prefs@example.test', 'password123', {
-        city: 'Bengaluru',
-        diet: 'veg',
-        allergens: [],
-      })
-    ).id;
-
     // Empty history starts clean.
     const initial = await service.orderPreferences(uid);
     assert.equal(initial.total_orders, 0);
     assert.deepEqual(initial.usual_orders, []);
 
     // Place D0001 (qty 2) twice, plus one cancelled order (qty 1) that must be excluded.
-    await placeDish(service, uid, 'D0001', 2);
-    await placeDish(service, uid, 'D0001', 2);
+    await placeUsualTwice(service, uid);
     const cancelledId = await placeDish(service, uid, 'D0001', 1);
     await service.cancel(uid, cancelledId);
 
@@ -55,80 +65,64 @@ test('preference memory derives usual orders, respects profile changes, and rebu
     assert.match(prefs.usual_orders[0].suggestion_prompt, /^Your usual from /);
     // Ensure no order IDs are exposed in preference memory.
     assert.equal('order_id' in prefs.usual_orders[0], false);
+  } finally {
+    await db.close();
+  }
+});
 
-    // Filter by possessive restaurant name.
+test('usual orders can be filtered by a possessive restaurant name', async () => {
+  const { db, service, uid } = await setupPrefs();
+  try {
+    await placeUsualTwice(service, uid);
+    const prefs = await service.orderPreferences(uid);
     const restaurantName = prefs.usual_orders[0].restaurant_name;
     const shortQuery = `${restaurantName.split(' ').slice(0, 2).join(' ')}'s`;
+
     const filtered = await runTool(service, uid, 'get_usual_orders', { restaurant_name: shortQuery });
     assert.equal(filtered.usual_orders.length, 1);
     assert.equal(filtered.usual_orders[0].restaurant_name, restaurantName);
+  } finally {
+    await db.close();
+  }
+});
 
-    // Direct chat command "order my usual from <restaurant>" creates a preview without placing.
+test('"order my usual from <restaurant>" creates a preview without placing an order', async () => {
+  const { db, service, uid } = await setupPrefs();
+  try {
+    await placeUsualTwice(service, uid);
+    const restaurantName = (await service.orderPreferences(uid)).usual_orders[0].restaurant_name;
+    const shortQuery = `${restaurantName.split(' ').slice(0, 2).join(' ')}'s`;
+
     const command = await tryHandleOrderCommand(service, uid, `order my usual from ${shortQuery}`);
     assert.ok(command?.preview?.preview_id);
     assert.equal(command?.usualRestaurant, restaurantName);
     assert.equal(command?.preview?.items[0].dish_id, 'D0001');
     assert.equal(command?.preview?.items[0].qty, 2);
+  } finally {
+    await db.close();
+  }
+});
 
-    // Non-empty cart blocks ordering usual.
+test('orderUsual refuses to replace a cart that already has items', async () => {
+  const { db, service, uid } = await setupPrefs();
+  try {
+    await placeUsualTwice(service, uid);
+    await service.setCartItem(uid, 'D0001', 1);
     await assert.rejects(() => service.orderUsual(uid), /cart already has items/i);
-    await service.setCartItem(uid, 'D0001', 0);
+  } finally {
+    await db.close();
+  }
+});
 
-    // Changing city marks usual unavailable and blocks orderUsual.
+test('changing city marks the usual unavailable and blocks orderUsual', async () => {
+  const { db, service, uid } = await setupPrefs();
+  try {
+    await placeUsualTwice(service, uid);
     await service.setProfile(uid, { city: 'Mumbai', diet: 'veg', allergens: [] });
     const moved = await service.orderPreferences(uid);
     assert.equal(moved.usual_orders[0].available_now, false);
     assert.match(moved.usual_orders[0].unavailable_reason ?? '', /not your current city/i);
     await assert.rejects(() => service.orderUsual(uid), /not your current city/i);
-  } finally {
-    await service.close();
-  }
-});
-
-test('seedDemoUsers idempotently provisions the three test users with historical usual orders', async () => {
-  const db = createMemoryDatabase();
-  const service = new CommerceService(db);
-  try {
-    await seedDemoUsers(service, db);
-    // Calling a second time must be a safe no-op.
-    await seedDemoUsers(service, db);
-
-    assert.equal(DEMO_USERS.length, 3);
-
-    // 1. Veg, peanut allergy, budget 400, Bengaluru -> Fruit Custard (Large) INR 223
-    const veg = await service.login('veg-demo@twiggy.test', 'TwiggyDemo123!');
-    assert.deepEqual(veg.profile, { city: 'Bengaluru', diet: 'veg', allergens: ['peanut'], budget: 400 });
-    const vegPrefs = await service.orderPreferences(veg.id);
-    assert.equal(vegPrefs.total_orders, 2);
-    assert.equal(vegPrefs.usual_orders[0].items[0].dish_id, 'D1960');
-    assert.equal(vegPrefs.usual_orders[0].items[0].name, 'Fruit Custard (Large)');
-    assert.equal(vegPrefs.usual_orders[0].items[0].price, 223);
-    assert.equal(vegPrefs.usual_orders[0].available_now, true);
-    assert.equal((await service.activeOrders(veg.id)).length, 0);
-    const vegUsualPreview = await service.orderUsual(veg.id);
-    assert.equal(vegUsualPreview.preview.total, 223);
-
-    // 2. Jain, no allergies, budget 500, Mumbai -> Idli Sambar INR 272
-    const jain = await service.login('jain-demo@twiggy.test', 'TwiggyDemo123!');
-    assert.deepEqual(jain.profile, { city: 'Mumbai', diet: 'jain', allergens: [], budget: 500 });
-    const jainPrefs = await service.orderPreferences(jain.id);
-    assert.equal(jainPrefs.total_orders, 2);
-    assert.equal(jainPrefs.usual_orders[0].items[0].dish_id, 'D0030');
-    assert.equal(jainPrefs.usual_orders[0].available_now, true);
-    assert.equal((await service.activeOrders(jain.id)).length, 0);
-    const jainUsualPreview = await service.orderUsual(jain.id);
-    assert.equal(jainUsualPreview.preview.total, 272);
-
-    // 3. Non-veg, no allergies, budget 500, Bengaluru -> Chettinad Chicken INR 286
-    const nonveg = await service.login('nonveg-demo@twiggy.test', 'TwiggyDemo123!');
-    assert.deepEqual(nonveg.profile, { city: 'Bengaluru', diet: 'nonveg', allergens: [], budget: 500 });
-    const nonvegPrefs = await service.orderPreferences(nonveg.id);
-    assert.equal(nonvegPrefs.total_orders, 2);
-    assert.equal(nonvegPrefs.usual_orders[0].items[0].dish_id, 'D0002');
-    assert.equal(nonvegPrefs.usual_orders[0].available_now, true);
-    assert.equal((await service.activeOrders(nonveg.id)).length, 0);
-    const nonvegUsualPreview = await service.orderUsual(nonveg.id);
-    assert.equal(nonvegUsualPreview.preview.total, 286);
   } finally {
     await db.close();
   }

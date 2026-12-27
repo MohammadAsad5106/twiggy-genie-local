@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 import { CommerceService, type Preview } from '../../src/commerce.js';
-import { createMemoryDatabase } from '../../src/db.js';
+import { createMemoryDatabase } from '../support/memory-db.js';
 import { Conversation } from '../../src/agent/conversation.js';
-import { chat, type Emit, type StreamEventMap, type StreamEventType } from '../../src/agent/agent.js';
+import { chat, describeClientError, type Emit, type StreamEventMap, type StreamEventType } from '../../src/agent/agent.js';
 import { SessionStore } from '../../src/agent/session.js';
+import { HttpError } from '../../src/errors.js';
 
 const TEST_LLM_CONFIG = { key: 'test-secret', model: undefined, base: undefined, custom: false };
 
@@ -44,7 +46,7 @@ function createSseResponse(chunks: string[]): Response {
 
 async function setup() {
   const db = createMemoryDatabase();
-  const service = new CommerceService(db);
+  const service = new CommerceService(db, loadDefaultCatalog());
   const sessions = new SessionStore();
   const user = await service.register('agent@example.test', 'password123', {
     city: 'Bengaluru',
@@ -62,7 +64,27 @@ function createRecorder() {
   return { out, emit };
 }
 
-test('custom chat credentials require a matching endpoint and model', async t => {
+test('custom chat credentials require a matching endpoint before any request is made', async t => {
+  const { service, sessions, uid, db } = await setup();
+  const mock = t.mock.method(globalThis, 'fetch', () => {
+    throw new Error('no request may be issued');
+  });
+  try {
+    await assert.rejects(
+      chat(service, uid, 'Hi', () => {}, {
+        sessions,
+        config: { key: 'mock-key', model: 'custom-model', base: undefined, custom: true },
+      }),
+      /LLM_BASE_URL/,
+    );
+    assert.equal(mock.mock.callCount(), 0);
+  } finally {
+    sessions.close();
+    await db.close();
+  }
+});
+
+test('a configured custom endpoint receives the documented chat request', async t => {
   const { service, sessions, uid, db } = await setup();
   const baseUrl = `https://${'example.test'}/v1`;
   const expectedEndpoint = `${baseUrl}/chat/completions`;
@@ -79,15 +101,6 @@ test('custom chat credentials require a matching endpoint and model', async t =>
     );
   });
   try {
-    await assert.rejects(
-      chat(service, uid, 'Hi', () => {}, {
-        sessions,
-        config: { key: 'mock-key', model: 'custom-model', base: undefined, custom: true },
-      }),
-      /LLM_BASE_URL/,
-    );
-    assert.equal(mock.mock.callCount(), 0);
-
     await chat(service, uid, 'Hi', () => {}, {
       sessions,
       config: { key: 'mock-key', model: 'custom-model', base: baseUrl, custom: true },
@@ -180,7 +193,7 @@ test('never executes an interrupted partial tool call', async t => {
               index: 0,
               delta: {
                 tool_calls: [
-                  { index: 0, id: 'call_1', function: { name: 'add_to_cart', arguments: '{"dish_id":"D0001","quantity":1}' } },
+                  { index: 0, id: 'call_1', function: { name: 'set_cart_item', arguments: '{"dish_id":"D0001","quantity":1}' } },
                 ],
               },
             },
@@ -317,7 +330,7 @@ test('agent cannot place even a valid fresh preview; a separate customer confirm
     assert.equal((await service.recentOrders(uid)).length, 0);
     assert.equal((await service.cart(uid)).items.length, 1);
 
-    const outcome = await conversation.turn(service, uid, 'haan', rec.emit);
+    const outcome = await conversation.turn(service, uid, 'yes', rec.emit);
     assert.equal(outcome.placedOrder, true);
     assert.equal((await service.recentOrders(uid)).length, 1);
     assert.equal((await service.cart(uid)).items.length, 0);
@@ -341,7 +354,7 @@ test('retries 429 and 503 responses without repeating an earlier cart action', a
                 index: 0,
                 delta: {
                   tool_calls: [
-                    { index: 0, id: 'call_add', function: { name: 'add_to_cart', arguments: '{"dish_id":"D0001","quantity":2}' } },
+                    { index: 0, id: 'call_add', function: { name: 'set_cart_item', arguments: '{"dish_id":"D0001","quantity":2}' } },
                   ],
                 },
               },
@@ -371,7 +384,7 @@ test('retries 429 and 503 responses without repeating an earlier cart action', a
     await chat(service, uid, 'Add two dosas', rec.emit, { sessions, config: TEST_LLM_CONFIG });
     assert.equal(calls, 4);
     assert.equal(
-      rec.out.filter(event => event.type === 'tool' && (event.value as StreamEventMap['tool']).name === 'add_to_cart').length,
+      rec.out.filter(event => event.type === 'tool' && (event.value as StreamEventMap['tool']).name === 'set_cart_item').length,
       1,
     );
     assert.equal((await service.cart(uid)).items[0].qty, 2);
@@ -411,4 +424,45 @@ test('step limit ends with a helpful response instead of throwing', async t => {
     sessions.close();
     await db.close();
   }
+});
+
+test('malformed tool arguments return an error result without dispatching the tool', async t => {
+  const { service, sessions, uid, db } = await setup();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', () => {
+    calls++;
+    const payload =
+      calls === 1
+        ? frame({
+            choices: [
+              {
+                index: 0,
+                delta: { tool_calls: [{ index: 0, id: 'bad_args', function: { name: 'set_cart_item', arguments: '{not json' } }] },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          }) + 'data: [DONE]\n\n'
+        : frame({ choices: [{ index: 0, delta: { content: 'Sorry about that.' }, finish_reason: 'stop' }] }) +
+          'data: [DONE]\n\n';
+    return Promise.resolve(createSseResponse([payload]));
+  });
+  try {
+    const rec = createRecorder();
+    await chat(service, uid, 'add something', rec.emit, { sessions, config: TEST_LLM_CONFIG });
+    const toolResult = rec.out.find(event => event.type === 'tool_result')?.value as StreamEventMap['tool_result'];
+    assert.deepEqual(toolResult.result, { error: 'Invalid tool arguments' });
+    assert.equal((await service.cart(uid)).items.length, 0);
+  } finally {
+    sessions.close();
+    await db.close();
+  }
+});
+
+test('describeClientError keeps HttpError messages but hides unexpected failures', async t => {
+  const logged = t.mock.method(console, 'error', () => {});
+  assert.equal(describeClientError(new HttpError(400, 'Cart changed; create a new preview'), 'test'), 'Cart changed; create a new preview');
+  assert.equal(logged.mock.callCount(), 0);
+  assert.equal(describeClientError(new Error('connection reset'), 'test context'), 'Internal server error');
+  assert.equal(logged.mock.callCount(), 1);
+  assert.match(String(logged.mock.calls[0].arguments[0]), /\[test context\].*connection reset/);
 });

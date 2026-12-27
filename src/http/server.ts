@@ -1,46 +1,66 @@
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { z } from 'zod';
 import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { chat, DEFAULT_MODEL } from '../agent/agent.js';
-import { Conversation, type AgentRunner } from '../agent/conversation.js';
-import { llmConfig, type LlmConfig } from '../agent/llm-config.js';
-import { SessionStore } from '../agent/session.js';
+import type { AgentRunner } from '../agent/conversation.js';
+import type { LlmConfig } from '../agent/llm-config.js';
+import type { SessionStore } from '../agent/session.js';
 import type { Emit } from '../agent/stream.js';
-import type { Catalog, Profile } from '../catalog.js';
-import { CommerceService, isPlaceResult, isPreview } from '../commerce.js';
-import { createDatabase, type Database } from '../db.js';
+import type { AuthenticatedUser } from '../app-actions.js';
+import {
+  approveGroupBudget,
+  authenticateRequest,
+  beginOrderingRequest,
+  buildCartPayload,
+  createEvalToken,
+  createGroup,
+  executeLockedTool,
+  healthPayload,
+  joinGroup,
+  leaveGroup,
+  loginUser,
+  orderPreferencesPayload,
+  parseChatMessage,
+  profilePayload,
+  registerUser,
+  rejectPreview,
+  resetChat,
+  revokeGroup,
+  runChatTurn,
+  updateProfile,
+} from '../app-actions.js';
+import { createAppRuntime, type AppRuntime } from '../app/runtime.js';
+import { sseEmitter } from '../app/sse-emitter.js';
+import type { Catalog } from '../catalog.js';
+import { loadDefaultCatalog } from '../catalog-node.js';
+import type { CommerceService } from '../commerce.js';
+import { createDatabase } from '../db-postgres.js';
+import type { Database } from '../db.js';
 import { seedDemoUsers } from '../demo-users.js';
-import { GroupOrders } from '../group/group.js';
-import { groupService } from '../group/group-service.js';
+import { isPlainObject } from '../errors.js';
+import type { GroupOrderStore } from '../group/group.js';
 import { isMainModule } from '../main-module.js';
-import { definitions, runTool } from '../tools.js';
+import { registerGenieTools } from '../mcp-tools.js';
 import { createSarvam, type Sarvam } from '../voice/sarvam.js';
 import { installVoice } from '../voice/voice.js';
 import { OrderStreamManager } from './order-stream.js';
 import {
-  HttpError,
   isAllowedOrigin,
-  isPlainObject,
   jsonBodyErrorMiddleware,
-  OrderLockCoordinator,
+  normalizeAllowedOrigins,
   parseAllowedOrigins,
   parseLoopbackHost,
   parseRequestHost,
-  sanitizeClientError,
   sendRouteError,
 } from './http-guards.js';
 
 const DEFAULT_PORT = 3_000;
 const DEFAULT_HOST = '0.0.0.0';
-const MAX_CHAT_MESSAGE_LENGTH = 4_000;
+const JSON_BODY_LIMIT = '100kb';
 const PACKAGE_ROOT_ENV = fileURLToPath(new URL('../../.env', import.meta.url));
 const PUBLIC_DIR = fileURLToPath(new URL('../../public', import.meta.url));
-
-type AuthenticatedUser = { id: string; profile: Profile };
 
 export type AppOptions = {
   databaseUrl?: string;
@@ -60,33 +80,61 @@ export type GenieApp = {
   server: Server;
   db: Database;
   service: CommerceService;
-  groups: GroupOrders;
+  groups: GroupOrderStore;
   sessions: SessionStore;
   init: () => Promise<void>;
   close: () => Promise<void>;
 };
 
-type AppContext = {
-  db: Database;
-  service: CommerceService;
-  groups: GroupOrders;
-  sessions: SessionStore;
-  conversations: Conversation;
-  locks: OrderLockCoordinator;
-  orderStream: OrderStreamManager;
-  resolveLlm: () => LlmConfig;
+type ExpressRuntime = AppRuntime<OrderStreamManager>;
+
+/** The HTTP verbs the route tables use. */
+type RouteMethod = 'get' | 'post' | 'put';
+
+/** The route-recording surface shared by the app itself and its routers. */
+type RouteRecorder = {
+  get(path: string, handler: express.RequestHandler): unknown;
+  post(path: string, handler: express.RequestHandler): unknown;
+  put(path: string, handler: express.RequestHandler): unknown;
 };
+
+/** One JSON route: read `req`, run the shared action, send back its payload. */
+type RouteDefinition = {
+  method: RouteMethod;
+  path: string;
+  run: (ctx: ExpressRuntime, req: Request, res: Response) => unknown;
+};
+
+/** Paths that must not accept a new turn while one is already in flight. */
+const ORDERING_GUARD_PATHS = ['/chat', '/tools', '/reject-preview'];
 
 function currentUser(res: Response): AuthenticatedUser {
   return res.locals.user as AuthenticatedUser;
 }
 
-function requireStringField(body: Record<string, unknown>, field: string): string {
-  const value = body[field];
-  if (typeof value !== 'string') {
-    throw new HttpError(400, `Field "${field}" must be a string`);
+/** The JSON body express.json() parsed; each handler narrows it itself. */
+function bodyOf(req: Request): Record<string, unknown> {
+  return req.body as Record<string, unknown>;
+}
+
+/** A single string query parameter, or undefined when it was absent or repeated. */
+function queryParam(req: Request, name: string): string | undefined {
+  const value = req.query[name];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** A non-blank string query parameter, trimmed. */
+function trimmedQueryParam(req: Request, name: string): string | undefined {
+  const trimmed = queryParam(req, name)?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function requireDatabaseUrl(): string {
+  const url = process.env.DATABASE_URL?.trim();
+  if (!url) {
+    throw new Error('DATABASE_URL is required (set a PostgreSQL connection string, e.g. from Neon).');
   }
-  return value;
+  return url;
 }
 
 const wrap =
@@ -98,386 +146,199 @@ const wrap =
     }
   };
 
-async function completeHostGroupOrder(ctx: AppContext, hostUid: string, orderId: string): Promise<void> {
-  const completion = await ctx.groups.completeWithOrder(hostUid, orderId);
-  if (completion.participant_ids.length > 0 && completion.group_code) {
-    await ctx.orderStream.notifyParticipants(
-      hostUid,
-      orderId,
-      completion.participant_ids,
-      completion.group_code,
-    );
-  }
-}
+const PUBLIC_ROUTES: readonly RouteDefinition[] = [
+  {
+    method: 'get',
+    path: '/api/health',
+    run: ctx => healthPayload(ctx),
+  },
+  {
+    method: 'post',
+    path: '/api/register',
+    run: (ctx, req) => registerUser(ctx, bodyOf(req)),
+  },
+  {
+    method: 'post',
+    path: '/api/login',
+    run: (ctx, req) => loginUser(ctx, bodyOf(req)),
+  },
+  {
+    method: 'post',
+    path: '/api/eval/token',
+    run: (ctx, req) => createEvalToken(ctx, bodyOf(req)),
+  },
+];
 
-async function applyToolSideEffects(
-  ctx: AppContext,
-  uid: string,
-  name: string,
-  input: Record<string, unknown>,
-  result: unknown,
-): Promise<void> {
-  if (name === 'preview_order' && isPreview(result)) {
-    ctx.conversations.notePreview(uid, result);
-    return;
-  }
-  if (name === 'add_to_cart') {
-    const owner = (await ctx.groups.activeOwner(uid)) ?? uid;
-    ctx.conversations.clearPendingPreview(owner);
-    return;
-  }
-  if (name === 'cancel_order') {
-    ctx.sessions.clearSession(uid);
-    return;
-  }
-  if (name === 'place_order' && isPlaceResult(result)) {
-    ctx.conversations.syncPendingAfterPlace(uid, String(input.preview_id ?? ''), result);
-    if (result.outcome === 'placed') await completeHostGroupOrder(ctx, uid, result.order_id);
-  }
-}
+const GROUP_ROUTES: readonly RouteDefinition[] = [
+  {
+    method: 'post',
+    path: '/group/create',
+    run: (ctx, _req, res) => createGroup(ctx, currentUser(res).id),
+  },
+  {
+    method: 'post',
+    path: '/group/revoke',
+    run: (ctx, _req, res) => revokeGroup(ctx, currentUser(res).id),
+  },
+  {
+    method: 'post',
+    path: '/group/join',
+    run: (ctx, req, res) => joinGroup(ctx, currentUser(res).id, bodyOf(req)),
+  },
+  {
+    method: 'post',
+    path: '/group/leave',
+    run: (ctx, _req, res) => leaveGroup(ctx, currentUser(res).id),
+  },
+  {
+    method: 'post',
+    path: '/group/approve-budget',
+    run: (ctx, _req, res) => approveGroupBudget(ctx, currentUser(res).id),
+  },
+];
 
-async function orderingServiceFor(ctx: AppContext, uid: string) {
-  return groupService(ctx.service, ctx.groups, uid, hostUid => {
-    ctx.sessions.clearPendingPreview(hostUid);
+/** Chat-session routes that stay usable while an order turn is in flight. */
+const ORDERING_SETUP_ROUTES: readonly RouteDefinition[] = [
+  {
+    method: 'post',
+    path: '/chat/reset',
+    run: (ctx, _req, res) => resetChat(ctx, currentUser(res).id),
+  },
+];
+
+const ORDERING_ROUTES: readonly RouteDefinition[] = [
+  {
+    method: 'get',
+    path: '/profile',
+    run: (_ctx, _req, res) => profilePayload(currentUser(res)),
+  },
+  {
+    method: 'put',
+    path: '/profile',
+    run: (ctx, req, res) => updateProfile(ctx, currentUser(res).id, req.body),
+  },
+  {
+    method: 'get',
+    path: '/preferences',
+    run: (ctx, req, res) =>
+      orderPreferencesPayload(ctx, currentUser(res).id, queryParam(req, 'restaurant')),
+  },
+  {
+    method: 'get',
+    path: '/cart',
+    run: (ctx, _req, res) => buildCartPayload(ctx, currentUser(res).id),
+  },
+  {
+    method: 'post',
+    path: '/reject-preview',
+    run: (ctx, req, res) => rejectPreview(ctx, currentUser(res).id, bodyOf(req)),
+  },
+  {
+    method: 'post',
+    path: '/tools/:name',
+    run: (ctx, req, res) =>
+      executeLockedTool(ctx, currentUser(res).id, String(req.params.name), bodyOf(req)),
+  },
+];
+
+function mountRoute(target: RouteRecorder, ctx: ExpressRuntime, route: RouteDefinition): void {
+  const handler = wrap(async (req: Request, res: Response) => {
+    res.json(await route.run(ctx, req, res));
   });
+  if (route.method === 'get') target.get(route.path, handler);
+  else if (route.method === 'post') target.post(route.path, handler);
+  else target.put(route.path, handler);
 }
 
-async function executeLockedTool(
-  ctx: AppContext,
-  uid: string,
-  toolName: string,
-  input: Record<string, unknown>,
-): Promise<unknown> {
-  const owner = await ctx.groups.activeOwner(uid);
-  return ctx.locks.withLock(uid, owner, async () => {
-    const activeService = await orderingServiceFor(ctx, uid);
-    const output = await runTool(activeService, uid, toolName, input);
-    await applyToolSideEffects(ctx, uid, toolName, input, output);
-    return output;
-  });
+function mountRoutes(
+  target: RouteRecorder,
+  ctx: ExpressRuntime,
+  routes: readonly RouteDefinition[],
+): void {
+  for (const route of routes) mountRoute(target, ctx, route);
 }
 
-function registerPublicRoutes(app: express.Express, ctx: AppContext): void {
-  app.get(
-    '/api/health',
-    wrap(async (_req, res) => {
-      await ctx.db.query('SELECT 1');
-      const { key, model, base, custom } = ctx.resolveLlm();
-      res.json({
-        ok: true,
-        database: 'postgres',
-        provider: custom ? 'openai-compatible' : 'nebius',
-        model: model || (custom ? null : DEFAULT_MODEL),
-        model_configured: Boolean(key) && (!custom || Boolean(model && base)),
-      });
-    }),
-  );
-
-  app.post(
-    '/api/register',
-    wrap(async (req, res) => {
-      const body = req.body as Record<string, unknown>;
-      const email = requireStringField(body, 'email');
-      const password = requireStringField(body, 'password');
-      const { token, profile } = await ctx.service.register(email, password, body.profile);
-      res.json({ token, profile });
-    }),
-  );
-
-  app.post(
-    '/api/login',
-    wrap(async (req, res) => {
-      const body = req.body as Record<string, unknown>;
-      const email = requireStringField(body, 'email');
-      const password = requireStringField(body, 'password');
-      const { id, token, profile } = await ctx.service.login(email, password);
-      ctx.sessions.clearSession(id);
-      res.json({ token, profile });
-    }),
-  );
-
-  app.post(
-    '/api/eval/token',
-    wrap(async (req, res) => {
-      const { token, profile } = await ctx.service.createEvalToken(req.body);
-      res.json({ token, profile });
-    }),
-  );
-}
-
-function registerGroupRoutes(api: Router, ctx: AppContext): void {
-  api.post(
-    '/group/create',
-    wrap(async (_req, res) => {
-      const uid = currentUser(res).id;
-      if (await ctx.groups.membership(uid)) {
-        throw new HttpError(400, 'Leave your current group before creating a group.');
-      }
-      ctx.locks.assertIdle(uid, uid);
-      res.json(await ctx.groups.create(uid));
-    }),
-  );
-
-  api.post(
-    '/group/revoke',
-    wrap(async (_req, res) => {
-      const uid = currentUser(res).id;
-      if (await ctx.groups.membership(uid)) {
-        throw new HttpError(403, 'Only the host can disable a shared group link.');
-      }
-      ctx.locks.assertIdle(uid, uid);
-      res.json(await ctx.groups.revoke(uid));
-    }),
-  );
-
-  api.post(
-    '/group/join',
-    wrap(async (req, res) => {
-      const body = req.body as Record<string, unknown>;
-      const token = requireStringField(body, 'token');
-      if (body.switch_host !== undefined && typeof body.switch_host !== 'boolean') {
-        throw new HttpError(400, 'Field "switch_host" must be a boolean');
-      }
-      const uid = currentUser(res).id;
-      const oldOwner = await ctx.groups.activeOwner(uid);
-      const targetOwner = await ctx.groups.requireGroupOwner(token);
-      ctx.locks.assertIdle(uid, oldOwner, targetOwner);
-      const result = await ctx.groups.join(token, uid, body.switch_host === true);
-      if (result.role === 'participant') ctx.sessions.clearSession(uid);
-      res.json(result);
-    }),
-  );
-
-  api.post(
-    '/group/leave',
-    wrap(async (_req, res) => {
-      const uid = currentUser(res).id;
-      ctx.locks.assertIdle(uid, await ctx.groups.activeOwner(uid));
-      await ctx.groups.leave(uid);
-      ctx.sessions.clearSession(uid);
-      res.json({ ok: true });
-    }),
-  );
-
-  api.post(
-    '/group/approve-budget',
-    wrap(async (_req, res) => {
-      const uid = currentUser(res).id;
-      const member = await ctx.groups.membership(uid);
-      if (!member) {
-        throw new HttpError(400, 'You are not in an active shared order.');
-      }
-      const result = await ctx.locks.withLock(uid, member.owner, async () =>
-        ctx.groups.approveParticipantBudget(uid),
-      );
-      res.json(result);
-    }),
-  );
-}
-
-function registerOrderingRoutes(api: Router, ctx: AppContext): void {
-  api.post(
-    '/chat/reset',
-    wrap(async (_req, res) => {
-      const uid = currentUser(res).id;
-      ctx.locks.assertIdle(uid, await ctx.groups.activeOwner(uid));
-      await ctx.service.invalidatePreviews(uid);
-      ctx.sessions.clearSession(uid);
-      res.json({ ok: true });
-    }),
-  );
-
-  api.use(['/chat', '/tools', '/reject-preview'], async (req, res, next) => {
+/** Reject ordering requests while a turn is in flight and start/refresh the chat session. */
+function orderingGuard(ctx: ExpressRuntime): express.RequestHandler {
+  return async (req, res, next) => {
     try {
-      const uid = currentUser(res).id;
-      const owner = await ctx.groups.activeOwner(uid);
-      if (ctx.locks.isBusy(uid, owner)) {
-        res.status(409).json({ error: 'A response is already in progress for this order' });
-        return;
-      }
-      const pageHeader = req.get('X-Chat-Id');
-      ctx.sessions.touchSession(uid, pageHeader ? pageHeader : undefined);
+      await beginOrderingRequest(ctx, currentUser(res).id, req.get('X-Chat-Id'));
       next();
     } catch (error) {
       sendRouteError(res, error, 'ordering');
     }
-  });
+  };
+}
 
-  api.get('/profile', wrap((_req, res) => res.json(currentUser(res).profile)));
-
-  api.get(
-    '/preferences',
-    wrap(async (req, res) => {
-      const uid = currentUser(res).id;
-      const restaurant = typeof req.query.restaurant === 'string' ? req.query.restaurant : undefined;
-      res.json(await ctx.service.orderPreferences(uid, restaurant));
-    }),
-  );
-
-  api.get(
-    '/orders/stream',
-    wrap(async (req, res) => {
-      const uid = currentUser(res).id;
-      const orderId = typeof req.query.order_id === 'string' && req.query.order_id.trim()
-        ? req.query.order_id.trim()
-        : undefined;
-      await ctx.orderStream.attach(req, res, uid, orderId);
-    }),
-  );
-
-  api.put(
-    '/profile',
-    wrap(async (req, res) => {
-      const uid = currentUser(res).id;
-      ctx.locks.assertIdle(uid, await ctx.groups.activeOwner(uid));
-      const updated = await ctx.service.setProfile(uid, req.body);
-      ctx.conversations.clearPendingPreview(uid);
-      res.json(updated);
-    }),
-  );
-
-  api.get(
-    '/cart',
-    wrap(async (_req, res) => {
-      const uid = currentUser(res).id;
-      const member = await ctx.groups.membership(uid);
-      const owner = await ctx.groups.activeOwner(uid);
-      const activeService = await orderingServiceFor(ctx, uid);
-      const shared_role = member ? 'participant' : owner ? 'host' : null;
-      const [cart, group_code, budget_approval, pending_budget_approvals, shared_order] =
-        await Promise.all([
-          activeService.cart(uid),
-          member ? Promise.resolve(member.code) : owner ? ctx.groups.groupCode(owner) : Promise.resolve(null),
-          member ? ctx.groups.budgetApprovalForParticipant(uid) : Promise.resolve(null),
-          shared_role === 'host' ? ctx.groups.pendingBudgetApprovals(uid) : Promise.resolve([]),
-          !shared_role ? ctx.groups.latestPlacedOrderForParticipant(uid) : Promise.resolve(null),
-        ]);
-      res.json({
-        ...cart,
-        shared_role,
-        group_code,
-        budget_approval,
-        pending_budget_approvals,
-        shared_order,
-      });
-    }),
-  );
-
-  api.post(
-    '/reject-preview',
-    wrap(async (req, res) => {
-      const uid = currentUser(res).id;
-      const previewId = requireStringField(req.body as Record<string, unknown>, 'preview_id');
-      const owner = await ctx.groups.activeOwner(uid);
-      const result = await ctx.locks.withLock(uid, owner, async () => {
-        const activeService = await orderingServiceFor(ctx, uid);
-        const rejected = await activeService.reject(uid, previewId);
-        ctx.sessions.clearSession(uid);
-        return rejected;
-      });
-      res.json(result);
-    }),
-  );
-
-  api.post(
-    '/tools/:name',
-    wrap(async (req, res) => {
-      const uid = currentUser(res).id;
-      const output = await executeLockedTool(ctx, uid, String(req.params.name), req.body as Record<string, unknown>);
-      res.json(output);
-    }),
-  );
-
-  api.post('/chat', (req, res) => {
-    void handleChatRoute(req, res, ctx);
+/** The order stream owns its response: SSE frames instead of a JSON envelope. */
+function orderStreamHandler(ctx: ExpressRuntime): express.RequestHandler {
+  return wrap(async (req, res) => {
+    await ctx.orderStream.attach(
+      req,
+      res,
+      currentUser(res).id,
+      trimmedQueryParam(req, 'order_id'),
+    );
   });
 }
 
-async function handleChatRoute(req: Request, res: Response, ctx: AppContext): Promise<void> {
+function registerOrderingRoutes(api: Router, ctx: ExpressRuntime): void {
+  mountRoutes(api, ctx, ORDERING_SETUP_ROUTES);
+  api.use(ORDERING_GUARD_PATHS, orderingGuard(ctx));
+  mountRoutes(api, ctx, ORDERING_ROUTES);
+  api.get('/orders/stream', orderStreamHandler(ctx));
+  api.post('/chat', chatHandler(ctx));
+}
+
+/** Stream one chat turn as SSE on the Express response. */
+function chatHandler(ctx: ExpressRuntime): express.RequestHandler {
+  return (req, res) => {
+    void handleChatRoute(req, res, ctx);
+  };
+}
+
+async function handleChatRoute(req: Request, res: Response, ctx: ExpressRuntime): Promise<void> {
   const uid = currentUser(res).id;
-  const body = req.body as Record<string, unknown>;
-  if (typeof body.message !== 'string' || !body.message.trim() || body.message.length > MAX_CHAT_MESSAGE_LENGTH) {
-    res.status(400).json({ error: 'Invalid message' });
+  let message: string;
+  try {
+    message = parseChatMessage(bodyOf(req));
+  } catch (error) {
+    sendRouteError(res, error, 'chat');
     return;
   }
-  const message = body.message;
+
   const abort = new AbortController();
   res.on('close', () => {
     if (!res.writableFinished) abort.abort();
   });
 
-  try {
-    const groupOwner = await ctx.groups.activeOwner(uid);
-    await ctx.locks.withLock(uid, groupOwner, async () => {
+  let streaming = false;
+  const emitEvent: Emit = sseEmitter(chunk => res.write(chunk), {
+    onFirstEvent: () => {
+      streaming = true;
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
-      const emit: Emit = (type, value) => res.write(`event: ${type}\ndata: ${JSON.stringify(value)}\n\n`);
-      try {
-        const activeService = await orderingServiceFor(ctx, uid);
-        const outcome = await ctx.conversations.turn(activeService, uid, message, emit, abort.signal);
-        if (outcome.placedOrder && outcome.orderId) {
-          await completeHostGroupOrder(ctx, uid, outcome.orderId);
-        } else if (outcome.placedOrder) {
-          await ctx.groups.revoke(uid);
-        }
-      } catch (error) {
-        if (!abort.signal.aborted) {
-          emit('error', sanitizeClientError(error, 'chat').message);
-        }
-      } finally {
-        if (!abort.signal.aborted) {
-          emit('done', {});
-          res.end();
-        }
-      }
-    });
+    },
+  });
+
+  try {
+    await runChatTurn(ctx, uid, message, emitEvent, abort.signal);
   } catch (error) {
     sendRouteError(res, error, 'chat');
+    return;
   }
+  if (streaming && !res.writableEnded) res.end();
 }
 
-const STRICT_YES_PATTERN = /^\s*yes\s*$/i;
-const MCP_PLACE_ORDER_SCHEMA = definitions.place_order.schema.extend({
-  user_reply: z
-    .string()
-    .describe('The customer\u2019s verbatim reply after reviewing the preview. Must be exactly "yes".'),
-});
-const MCP_PLACE_ORDER_DESCRIPTION =
-  'Place an order from a valid, unexpired preview_id returned by preview_order. Stop after preview_order, ask the customer to confirm, and only call this tool if their reply is exactly "yes". If over budget, the first approve accepts the budget exception only; obtain a separate "yes" for order approval. Above \u20b92,000 obtain another separate "yes".';
-
-function registerMcpRoutes(app: express.Express, auth: express.RequestHandler, ctx: AppContext): void {
+function registerMcpRoutes(
+  app: express.Express,
+  auth: express.RequestHandler,
+  ctx: ExpressRuntime,
+): void {
   app.post('/mcp', auth, async (req, res) => {
-    const mcpServer = new McpServer({ name: 'twiggy-genie', version: '1.0.0' });
     const uid = currentUser(res).id;
-    for (const [name, def] of Object.entries(definitions)) {
-      const isPlaceOrder = name === 'place_order';
-      mcpServer.registerTool(
-        name,
-        {
-          description: isPlaceOrder ? MCP_PLACE_ORDER_DESCRIPTION : def.description,
-          inputSchema: isPlaceOrder ? MCP_PLACE_ORDER_SCHEMA : def.schema,
-        },
-        async (args: Record<string, unknown>) => {
-          try {
-            if (isPlaceOrder) {
-              const userReply = typeof args.user_reply === 'string' ? args.user_reply : '';
-              if (!STRICT_YES_PATTERN.test(userReply)) {
-                throw new HttpError(400, 'Order not placed: customer reply must be exactly "yes".');
-              }
-            }
-            const output = await executeLockedTool(ctx, uid, name, args);
-            return {
-              content: [{ type: 'text' as const, text: JSON.stringify(output) }],
-            };
-          } catch (error) {
-            return {
-              isError: true,
-              content: [{ type: 'text' as const, text: sanitizeClientError(error, 'mcp').message }],
-            };
-          }
-        },
-      );
-    }
+    const mcpServer = new McpServer({ name: 'twiggy-genie', version: '1.0.0' });
+    registerGenieTools(mcpServer, (name, args) => executeLockedTool(ctx, uid, name, args));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => {
       void transport.close();
@@ -496,91 +357,72 @@ function registerMcpRoutes(app: express.Express, auth: express.RequestHandler, c
   app.all('/mcp', auth, (_req, res) => res.status(405).end());
 }
 
-function createAuthMiddleware(service: CommerceService): express.RequestHandler {
+function createAuthMiddleware(ctx: ExpressRuntime): express.RequestHandler {
   return async (req: Request, res: Response, next: NextFunction) => {
-    const match = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
-    if (!match) {
-      res.status(401).json({ error: 'Authentication required' });
-      return;
-    }
     try {
-      res.locals.user = await service.authenticateToken(match[1]);
+      res.locals.user = await authenticateRequest(ctx, req.headers.authorization ?? null);
       next();
     } catch (error) {
-      if (error instanceof HttpError && error.status === 401) {
-        res.status(401).json({ error: 'Authentication required' });
-        return;
-      }
       sendRouteError(res, error, 'auth');
     }
   };
 }
 
-export function createApp(options?: AppOptions): GenieApp {
-  const opts = options ?? {};
-  const app = express();
-  app.set('trust proxy', 1);
-  const server = createServer(app);
-  const ownsDb = !opts.db;
-  const db = opts.db ?? createDatabase(opts.databaseUrl ?? process.env.DATABASE_URL);
-  const service = new CommerceService(db, opts.catalog, opts.orderStageStepMs);
-  const groups = new GroupOrders(service, db);
-  const sessions = new SessionStore();
-  const orderStream = new OrderStreamManager(service, undefined, groups);
-  const resolveLlm = opts.llm ?? llmConfig;
-  const agentRunner: AgentRunner =
-    opts.runAgent ??
-    ((svc, uid, msg, emit, runOpts) =>
-      chat(svc, uid, msg, emit, {
-        sessions: runOpts?.sessions ?? sessions,
-        signal: runOpts?.signal,
-        config: runOpts?.config ?? resolveLlm(),
-      }));
-  const conversations = new Conversation(agentRunner, sessions);
-  const ctx: AppContext = {
-    db,
-    service,
-    groups,
-    sessions,
-    conversations,
-    locks: new OrderLockCoordinator(),
-    orderStream,
-    resolveLlm,
-  };
+/** Host/origin policy shared by the HTTP guard and the voice WebSocket upgrade. */
+type OriginPolicy = {
+  localOnly: boolean;
+  checkOrigin: (host: string, origin?: string) => boolean;
+};
 
+function createOriginPolicy(opts: AppOptions): OriginPolicy {
   const allowedOrigins = opts.allowedOrigins
-    ? new Set(opts.allowedOrigins.map(o => o.trim().toLowerCase().replace(/\/+$/, '')).filter(Boolean))
+    ? normalizeAllowedOrigins(opts.allowedOrigins)
     : parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
   const localOnly = opts.localOnly ?? false;
-  const checkOrigin = (host: string, origin?: string) =>
-    isAllowedOrigin(host, origin, { allowedOrigins, localOnly, expectedPort: opts.port });
+  return {
+    localOnly,
+    checkOrigin: (host, origin) =>
+      isAllowedOrigin(host, origin, { allowedOrigins, localOnly, expectedPort: opts.port }),
+  };
+}
 
+function applyCorsHeaders(res: Response, originHeader: string): void {
+  res.setHeader('Access-Control-Allow-Origin', originHeader);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Chat-Id, Mcp-Session-Id');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+}
+
+/** Reject foreign hosts/origins and answer CORS preflight before any parsing. */
+function installHostGuard(app: express.Express, policy: OriginPolicy): void {
   app.use((req, res, next) => {
     const hostHeader = req.headers.host ?? '';
-    const validHost = localOnly ? parseLoopbackHost(hostHeader) : parseRequestHost(hostHeader);
+    const validHost = policy.localOnly ? parseLoopbackHost(hostHeader) : parseRequestHost(hostHeader);
     if (!validHost) {
-      res.status(403).send(localOnly ? 'Local host required' : 'Invalid host');
+      res.status(403).send(policy.localOnly ? 'Local host required' : 'Invalid host');
       return;
     }
     const originHeader = req.headers.origin;
-    if (originHeader && !checkOrigin(hostHeader, originHeader)) {
+    if (originHeader && !policy.checkOrigin(hostHeader, originHeader)) {
       res.status(403).send('Invalid origin');
       return;
     }
-    if (originHeader) {
-      res.setHeader('Access-Control-Allow-Origin', originHeader);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Chat-Id, Mcp-Session-Id');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      if (req.method === 'OPTIONS') {
-        res.status(204).end();
-        return;
-      }
+    if (!originHeader) {
+      next();
+      return;
+    }
+    applyCorsHeaders(res, originHeader);
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
     }
     next();
   });
+}
 
-  app.use(express.json({ limit: '100kb' }));
+/** Parse JSON bodies and reject non-object bodies for POST and PUT. */
+function installJsonBodyHandling(app: express.Express): void {
+  app.use(express.json({ limit: JSON_BODY_LIMIT }));
   app.use(jsonBodyErrorMiddleware);
   app.use((req, res, next) => {
     if ((req.method === 'POST' || req.method === 'PUT') && !isPlainObject(req.body)) {
@@ -589,40 +431,93 @@ export function createApp(options?: AppOptions): GenieApp {
     }
     next();
   });
-  app.use(express.static(PUBLIC_DIR));
+}
 
-  registerPublicRoutes(app, ctx);
-  const auth = createAuthMiddleware(service);
+function installRoutes(app: express.Express, runtime: ExpressRuntime): void {
+  app.use(express.static(PUBLIC_DIR));
+  mountRoutes(app, runtime, PUBLIC_ROUTES);
+  const auth = createAuthMiddleware(runtime);
   const apiRouter = Router();
   apiRouter.use(auth);
-  registerGroupRoutes(apiRouter, ctx);
-  registerOrderingRoutes(apiRouter, ctx);
+  mountRoutes(apiRouter, runtime, GROUP_ROUTES);
+  registerOrderingRoutes(apiRouter, runtime);
   app.use('/api', apiRouter);
-  registerMcpRoutes(app, auth, ctx);
+  registerMcpRoutes(app, auth, runtime);
+}
 
-  const wss = installVoice(server, {
+function createRuntime(
+  opts: AppOptions,
+): { runtime: ExpressRuntime; db: Database; ownsDb: boolean } {
+  const ownsDb = !opts.db;
+  const db = opts.db ?? createDatabase(opts.databaseUrl ?? requireDatabaseUrl());
+  const catalog = opts.catalog ?? loadDefaultCatalog();
+  const runtime = createAppRuntime<OrderStreamManager>({
+    db,
+    catalog,
+    orderStageStepMs: opts.orderStageStepMs,
+    resolveLlm: opts.llm,
+    runAgent: opts.runAgent,
+    createOrderStream: (service, groups) => new OrderStreamManager(service, undefined, groups),
+  });
+  return { runtime, db, ownsDb };
+}
+
+type VoiceServer = ReturnType<typeof installVoice>;
+type Lifecycle = Pick<GenieApp, 'init' | 'close'>;
+
+function createLifecycle(
+  runtime: ExpressRuntime,
+  server: Server,
+  voice: VoiceServer,
+  ownsDb: boolean,
+): Lifecycle {
+  return {
+    async init() {
+      await runtime.service.init();
+      await runtime.groups.init();
+    },
+    async close() {
+      runtime.orderStream.close();
+      runtime.sessions.close();
+      for (const client of voice.clients) client.terminate();
+      await new Promise<void>(resolve => voice.close(() => resolve()));
+      if (server.listening) {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+      if (ownsDb) await runtime.db.close();
+    },
+  };
+}
+
+export function createApp(options?: AppOptions): GenieApp {
+  const opts = options ?? {};
+  const app = express();
+  app.set('trust proxy', 1);
+  const server = createServer(app);
+  const { runtime, db, ownsDb } = createRuntime(opts);
+  const originPolicy = createOriginPolicy(opts);
+
+  installHostGuard(app, originPolicy);
+  installJsonBodyHandling(app);
+  installRoutes(app, runtime);
+
+  const voice = installVoice(server, {
     provider: opts.sarvam ?? null,
-    userForToken: async token => (await service.authenticateToken(token)).id,
-    allowedOrigin: (host, origin) => Boolean(origin) && checkOrigin(host, origin),
+    userForToken: async token => (await runtime.service.authenticateToken(token)).id,
+    allowedOrigin: (host, origin) => Boolean(origin) && originPolicy.checkOrigin(host, origin),
   });
 
-  const init = async () => {
-    await service.init();
-    await groups.init();
+  const { init, close } = createLifecycle(runtime, server, voice, ownsDb);
+  return {
+    app,
+    server,
+    db,
+    service: runtime.service,
+    groups: runtime.groups,
+    sessions: runtime.sessions,
+    init,
+    close,
   };
-
-  const close = async () => {
-    orderStream.close();
-    sessions.close();
-    for (const client of wss.clients) client.terminate();
-    await new Promise<void>(resolve => wss.close(() => resolve()));
-    if (server.listening) {
-      await new Promise<void>(resolve => server.close(() => resolve()));
-    }
-    if (ownsDb) await db.close();
-  };
-
-  return { app, server, db, service, groups, sessions, init, close };
 }
 
 if (isMainModule(import.meta.url)) {
@@ -632,7 +527,7 @@ if (isMainModule(import.meta.url)) {
   const sarvamKey = process.env.SARVAM_API_KEY?.trim();
   const instance = createApp({
     port,
-    sarvam: sarvamKey ? createSarvam(sarvamKey) : null,
+    sarvam: sarvamKey ? createSarvam(sarvamKey, { baseUrl: process.env.SARVAM_API_BASE }) : null,
   });
   instance
     .init()

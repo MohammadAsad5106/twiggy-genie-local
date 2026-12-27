@@ -3,17 +3,35 @@ import {
   APPROVALS,
   MAX_ITEM_QUANTITY,
   type MenuResult,
+  type SearchQuery,
   type SearchResult,
 } from './catalog.js';
 import type { Cart, OrderingService, PlaceResult, Preview, TrackedOrder } from './commerce.js';
-import { formatZodError, HttpError } from './http/errors.js';
-import type { OrderPreferences } from './preferences.js';
+import { formatZodError, HttpError } from './errors.js';
+import type { OrderPreferences } from './order-model.js';
 import {
   timeSuggestions,
   weatherSuggestions,
   type TimeSuggestionsResult,
   type WeatherSuggestionsResult,
 } from './suggestions.js';
+
+// Typed against SearchQuery so adding a field there is a compile error until
+// this schema (and therefore the model-facing tool schema) handles it.
+const searchQuerySchema = z.object({
+  query: z.string().optional(),
+  city: z.string().optional(),
+  cuisine: z.string().optional(),
+  min_price: z.number().nonnegative().optional(),
+  max_price: z.number().positive().optional(),
+  max_eta_minutes: z.number().positive().optional(),
+  min_spice: z.number().int().min(1).max(5).optional(),
+  max_spice: z.number().int().min(1).max(5).optional(),
+  veg_only: z.boolean().optional(),
+  include_over_budget: z.boolean().optional(),
+  min_rating: z.number().min(0).max(5).optional(),
+  limit: z.number().int().min(1).max(MAX_ITEM_QUANTITY).optional(),
+}) satisfies z.ZodType<SearchQuery>;
 
 export const definitions = {
   suggest_by_time: {
@@ -36,30 +54,22 @@ export const definitions = {
   search_restaurants: {
     description:
       'Search eligible dishes. Use cuisine for categories: South Indian, North Indian, Chinese, Street Food, Biryani, Healthy, Seafood, Desserts. For sweets, dessert, mithai or meetha use cuisine="Desserts" and omit query. Use query only for a specific dish or restaurant name, e.g. "gulab jamun" or "Sweet House". Never search phrases like "sweet dishes", "desser dishes", "food options" or whole sentences. For general requests omit query and cuisine. Use min_spice for spicy requests, max_eta_minutes for speed and structured price fields for budget. Use include_over_budget only when the customer asks to consider spending over their saved budget.',
-    schema: z.object({
-      query: z.string().optional(),
-      city: z.string().optional(),
-      cuisine: z.string().optional(),
-      min_price: z.number().nonnegative().optional(),
-      max_price: z.number().positive().optional(),
-      max_eta_minutes: z.number().positive().optional(),
-      min_spice: z.number().int().min(1).max(5).optional(),
-      max_spice: z.number().int().min(1).max(5).optional(),
-      veg_only: z.boolean().optional(),
-      include_over_budget: z.boolean().optional(),
-      min_rating: z.number().min(0).max(5).optional(),
-      limit: z.number().int().min(1).max(MAX_ITEM_QUANTITY).optional(),
-    }),
+    schema: searchQuerySchema,
   },
   get_menu: {
     description: 'Get a restaurant menu with dietary blocks',
     schema: z.object({ restaurant_id: z.string() }),
   },
-  add_to_cart: {
-    description: 'Set absolute dish quantity in the cart; zero removes the dish',
+  set_cart_item: {
+    description: 'Set the item quantity in the cart; zero removes the dish',
     schema: z.object({
       dish_id: z.string(),
-      quantity: z.number().int().min(0).max(MAX_ITEM_QUANTITY),
+      quantity: z
+        .number()
+        .int()
+        .min(0)
+        .max(MAX_ITEM_QUANTITY)
+        .describe('Sets the item quantity in the cart; 0 removes the dish'),
     }),
   },
   view_cart: {
@@ -96,7 +106,7 @@ export type ToolResultMap = {
   get_usual_orders: OrderPreferences;
   search_restaurants: SearchResult[];
   get_menu: MenuResult;
-  add_to_cart: Cart;
+  set_cart_item: Cart;
   view_cart: Cart;
   preview_order: Preview;
   place_order: PlaceResult;
@@ -148,8 +158,8 @@ export async function runTool(service: OrderingService, uid: string, name: strin
       const args = parseInput(definitions.get_menu.schema, input);
       return service.menu(uid, args.restaurant_id);
     }
-    case 'add_to_cart': {
-      const args = parseInput(definitions.add_to_cart.schema, input);
+    case 'set_cart_item': {
+      const args = parseInput(definitions.set_cart_item.schema, input);
       return service.setCartItem(uid, args.dish_id, args.quantity);
     }
     case 'view_cart': {

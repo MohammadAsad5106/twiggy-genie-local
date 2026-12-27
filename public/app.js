@@ -2,20 +2,149 @@ import { orderCard, updateOrderCard } from './order.js';
 import { renderReply, speechText } from './reply.js';
 import { createVoice } from './voice.js';
 
-const $ = selector => document.querySelector(selector);
+/**
+ * Cart line item as the commerce API returns it.
+ * @typedef {object} CartItemData
+ * @property {string} dish_id
+ * @property {string} name
+ * @property {number} qty
+ * @property {number} price
+ */
+
+/**
+ * Profile fields this script reads and writes.
+ * @typedef {object} ProfileData
+ * @property {string} city
+ * @property {string} diet
+ * @property {string[]} allergens
+ * @property {number|null} [budget]
+ */
+
+/**
+ * Shared (group) order as the cart endpoint and the SSE stream send it.
+ * @typedef {object} SharedOrderData
+ * @property {string} [order_id]
+ * @property {string} [status]
+ * @property {string} [message]
+ * @property {string} [group_code]
+ * @property {string} [restaurant_name]
+ * @property {number} [total]
+ * @property {number} [eta_minutes]
+ * @property {CartItemData[]} [items]
+ */
+
+/**
+ * Order status event from GET /api/orders/stream.
+ * @typedef {SharedOrderData & {shared?: boolean, initial?: boolean}} OrderEventData
+ */
+
+/**
+ * One participant's over-budget approval state.
+ * @typedef {object} ParticipantApprovalData
+ * @property {boolean} [required]
+ * @property {boolean} [approved]
+ * @property {number} [cart_total]
+ * @property {number} [over_amount]
+ * @property {number} [budget_limit]
+ * @property {string} [budget_source]
+ */
+
+/**
+ * A participant still owing an over-budget approval.
+ * @typedef {object} PendingApprovalData
+ * @property {number} over_amount
+ * @property {number} budget_limit
+ */
+
+/**
+ * Cart payload from GET /api/cart.
+ * @typedef {object} CartData
+ * @property {CartItemData[]} items
+ * @property {number} total
+ * @property {string} [group_code]
+ * @property {string|null} [shared_role]
+ * @property {SharedOrderData} [shared_order]
+ * @property {ParticipantApprovalData|null} [budget_approval]
+ * @property {PendingApprovalData[]} [pending_budget_approvals]
+ */
+
+/**
+ * Checkout preview from preview_order and the confirmation stream event.
+ * @typedef {object} PreviewData
+ * @property {string} preview_id
+ * @property {number} total
+ * @property {number} eta_minutes
+ * @property {number} expires
+ * @property {number|null} budget
+ * @property {boolean} over_budget
+ * @property {boolean} [second_confirmation_required]
+ * @property {'approve_budget'|'confirm_order'|'confirm_again'|'place'} [next_approval]
+ */
+
+/**
+ * One row of GET /api/preferences' usual orders.
+ * @typedef {object} UsualOrderData
+ * @property {boolean} [available_now]
+ * @property {string} suggestion_prompt
+ * @property {string} [restaurant_name]
+ */
+
+/**
+ * Members this page's markup guarantees for every selector below: the lookups
+ * mix inputs, selects, dialogs and plain containers, so declaring the used
+ * subset here avoids a cast at each of the ~120 call sites.
+ * @typedef {HTMLElement & {
+ *   value: string,
+ *   disabled: boolean,
+ *   type: string,
+ *   placeholder: string,
+ *   autocomplete: string,
+ *   open: boolean,
+ *   options: HTMLOptionsCollection,
+ *   selectedOptions: HTMLCollectionOf<HTMLOptionElement>,
+ *   content: DocumentFragment,
+ *   select(): void,
+ *   add(option: HTMLOptionElement, before?: HTMLElement | number | null): void,
+ *   requestSubmit(submitter?: HTMLElement | null): void,
+ *   showModal(): void,
+ *   close(): void,
+ * }} PageElement
+ */
+
+/** @type {(selector: string) => PageElement} */
+const $ = selector => /** @type {PageElement} */ (document.querySelector(selector));
+/** @type {(selector: string) => HTMLButtonElement[]} */
+const allButtons = selector =>
+  Array.from(document.querySelectorAll(selector), element => /** @type {HTMLButtonElement} */ (element));
+
+/**
+ * Human-readable message for a thrown value; API and fetch failures are Errors.
+ * @param {unknown} error
+ * @returns {string}
+ */
+const errorText = error => (error instanceof Error ? error.message : String(error));
+
 const messages = $('#messages');
 const review = $('#review');
 const input = $('#message');
 const voice = createVoice(() => token);
 let token = sessionStorage.getItem('twiggy-token') || '';
 let registering = false;
-let currentProfile;
+/**
+ * Holds the signed-in profile; setProfile() replaces it as soon as the
+ * workspace opens, and nothing reads it before then.
+ * @type {ProfileData}
+ */
+let currentProfile = { city: '', diet: '', allergens: [] };
 let busy = false;
 let itemCount = 0;
+/** @type {string|null} */
 let sharedRole = null;
 let hasPendingParticipantApproval = false;
+/** @type {SharedOrderData|null} */
 let activeSharedOrder = null;
 const idleMs = 15 * 60 * 1000;
+/** @type {Record<string, string>} */
 const STATUS_LABELS = {
   PLACED: 'Order placed',
   ACCEPTED: 'Accepted by restaurant',
@@ -27,15 +156,20 @@ const STATUS_LABELS = {
 const EXPIRED_GROUP_MESSAGE = 'This group ended or your link expired. You are viewing your personal cart.';
 let pageId = crypto.randomUUID();
 let deadline = 0;
+/** @type {ReturnType<typeof setTimeout>|undefined} */
 let idleTimer;
 let lastCartSignature = '';
 const groupToken = new URLSearchParams(location.hash.slice(1)).get('group');
+/** @type {string|null} */
 let groupJoinState = null;
 let groupJoinError = '';
+/** @type {AbortController|null} */
 let orderStreamAbort = null;
+/** @type {ReturnType<typeof setTimeout>|null} */
 let orderStreamTimer = null;
 const seenOrderStatuses = new Set();
 
+/** @param {string} notice */
 function resetView(notice) {
   clearTimeout(idleTimer);
   deadline = 0;
@@ -79,7 +213,7 @@ $('#new-chat').onclick = async () => {
     await refresh();
     input.focus();
   } catch (error) {
-    $('#cart-error').textContent = error.message;
+    $('#cart-error').textContent = errorText(error);
   } finally {
     busy = false;
     updateControls();
@@ -87,6 +221,12 @@ $('#new-chat').onclick = async () => {
   }
 };
 
+/**
+ * @param {string} tag
+ * @param {string} [text]
+ * @param {string} [cls]
+ * @returns {HTMLElement}
+ */
 function node(tag, text, cls) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -98,23 +238,41 @@ function headers() {
   return {'Content-Type':'application/json', 'X-Chat-Id':pageId, ...(token ? {Authorization:'Bearer ' + token} : {})};
 }
 
+/**
+ * @param {string} path
+ * @param {string} [method]
+ * @param {unknown} [payload]
+ */
 async function api(path, method = 'GET', payload) {
   const response = await fetch(path, {method, headers: headers(), body: JSON.stringify(payload)});
   const data = await response.json();
   if (!response.ok) throw Error(data.error || 'Request failed');
   return data;
 }
+/**
+ * @param {string} name
+ * @param {unknown} data
+ */
 const tool = (name, data) => api('/api/tools/' + name, 'POST', data);
 
+/**
+ * @param {string} target
+ * @param {string} prefix
+ */
 function installFields(target, prefix) {
-  const fields = $('#fields').content.cloneNode(true);
+  const fields = /** @type {DocumentFragment} */ ($('#fields').content.cloneNode(true));
   for (const field of fields.querySelectorAll('[id]')) field.id = prefix + field.id;
   $(target).append(fields);
 }
 installFields('#signup-fields', '');
 installFields('#profile-form fieldset', 'p-');
 
+/**
+ * @param {string} [prefix]
+ * @returns {ProfileData}
+ */
 function profile(prefix = '') {
+  /** @param {string} name */
   const field = name => $('#' + prefix + name).value.trim();
   return {
     city: field('city'), diet: field('diet'),
@@ -123,6 +281,7 @@ function profile(prefix = '') {
   };
 }
 
+/** @param {ProfileData} data */
 function setProfile(data) {
   currentProfile = data;
   $('#place').textContent = data.city;
@@ -135,8 +294,10 @@ function setProfile(data) {
     city.add(previous);
   }
   city.value = knownCity?.value ?? data.city;
-  for (const key of ['diet','allergens','budget']) {
-    $('#p-' + key).value = key === 'allergens' ? data.allergens.join(', ') : data[key] ?? '';
+  /** @type {Array<'diet'|'allergens'|'budget'>} */
+  const profileFields = ['diet','allergens','budget'];
+  for (const key of profileFields) {
+    $('#p-' + key).value = key === 'allergens' ? data.allergens.join(', ') : String(data[key] ?? '');
   }
   const summary = [$('#p-diet').selectedOptions[0].textContent];
   if (data.budget) summary.push('Up to ₹' + data.budget);
@@ -144,9 +305,17 @@ function setProfile(data) {
   $('#summary').textContent = summary.join(' · ');
 }
 
+/**
+ * Map a /api/group/join result onto the dialog's connection state.
+ * @param {{shared_role: string|null, switch_required: boolean}} result
+ */
+function joinStateOf(result) {
+  return result.switch_required ? 'switch_required' : result.shared_role;
+}
+
 async function openWorkspace() {
   const data = await api('/api/profile');
-  if(groupToken){try{groupJoinState=(await api('/api/group/join','POST',{token:groupToken})).role;}catch(error){groupJoinError=error.message;}}
+  if(groupToken){try{groupJoinState=joinStateOf(await api('/api/group/join','POST',{token:groupToken}));}catch(error){groupJoinError=errorText(error);}}
   await refresh();
   setProfile(data);
   $('#auth').hidden = true;
@@ -182,6 +351,7 @@ $('#auth-form').onsubmit = async event => {
   $('#register').disabled = $('#auth-submit').disabled = true;
   $('#auth-error').textContent = '';
   try {
+    /** @type {{email: string, password: string, profile?: ProfileData}} */
     const credentials = {email:$('#email').value, password:$('#password').value};
     if (registering) credentials.profile = profile();
     const result = await api(registering ? '/api/register' : '/api/login', 'POST', credentials);
@@ -189,8 +359,8 @@ $('#auth-form').onsubmit = async event => {
     sessionStorage.setItem('twiggy-token', token);
     await openWorkspace();
   } catch (error) {
-    $('#auth-error').textContent = error.message.includes('UNIQUE constraint')
-      ? 'That email already has an account. Sign in instead.' : error.message;
+    $('#auth-error').textContent = errorText(error).includes('UNIQUE constraint')
+      ? 'That email already has an account. Sign in instead.' : errorText(error);
   } finally {
     $('#register').disabled = $('#auth-submit').disabled = false;
   }
@@ -203,10 +373,10 @@ $('#logout').onclick = () => {
   sessionStorage.removeItem('twiggy-token');
   location.reload();
 };
-for (const button of document.querySelectorAll('.close')) {
-  button.onclick = () => button.closest('dialog').close();
+for (const button of allButtons('.close')) {
+  button.onclick = () => /** @type {HTMLDialogElement|null} */ (button.closest('dialog'))?.close();
 }
-for (const button of document.querySelectorAll('[data-profile]')) {
+for (const button of allButtons('[data-profile]')) {
   button.onclick = () => {
     setProfile(currentProfile);
     $('#profile-form .error').textContent = '';
@@ -229,7 +399,7 @@ $('#profile-form').onsubmit = async event => {
     updateControls();
     void refreshPreferences();
   } catch (error) {
-    $('#profile-form .error').textContent = error.message;
+    $('#profile-form .error').textContent = errorText(error);
   } finally {
     save.disabled = false;
   }
@@ -240,11 +410,12 @@ function updateControls() {
   $('#preview').hidden = sharedRole==='participant' || !!review.querySelector('button');
   $('#preview').disabled = busy || !itemCount || hasPendingParticipantApproval;
   $('#send').disabled = busy;
-  for (const button of document.querySelectorAll('#review button, [data-profile], .stepper button, #budget-approval button')) {
-    const blockedByParticipantApproval = hasPendingParticipantApproval && button.closest('#review') && button.classList.contains('primary');
+  for (const button of allButtons('#review button, [data-profile], .stepper button, #budget-approval button')) {
+    const blockedByParticipantApproval = Boolean(hasPendingParticipantApproval && button.closest('#review') && button.classList.contains('primary'));
     button.disabled = busy || button.hasAttribute('data-limit') || blockedByParticipantApproval;
   }
 }
+/** @param {() => Promise<void>} action */
 async function cartAction(action) {
   if (busy) return;
   checkIdle();
@@ -255,7 +426,7 @@ async function cartAction(action) {
     await action();
     noteActivity();
   } catch (error) {
-    $('#cart-error').textContent = error.message;
+    $('#cart-error').textContent = errorText(error);
     review.replaceChildren();
     await refresh().catch(() => {});
   } finally {
@@ -265,6 +436,11 @@ async function cartAction(action) {
   }
 }
 
+/**
+ * @param {CartItemData} item
+ * @param {number} delta
+ * @returns {HTMLElement}
+ */
 function stepButton(item, delta) {
   const button = node('button', delta > 0 ? '+' : '−');
   const action = delta > 0 ? 'Increase quantity of ' : item.qty === 1 ? 'Remove ' : 'Decrease quantity of ';
@@ -272,7 +448,7 @@ function stepButton(item, delta) {
   button.title = action + item.name;
   if (item.qty >= 20 && delta > 0) button.dataset.limit = '';
   button.onclick = () => cartAction(async () => {
-    const cart = await tool('add_to_cart', {dish_id:item.dish_id, quantity:item.qty + delta});
+    const cart = await tool('set_cart_item', {dish_id:item.dish_id, quantity:item.qty + delta});
     review.replaceChildren();
     await refresh();
     if (sharedRole !== 'participant' && currentProfile.budget != null && cart.total > currentProfile.budget) {
@@ -282,6 +458,7 @@ function stepButton(item, delta) {
   return button;
 }
 
+/** @param {SharedOrderData} order */
 function formatSharedStatusMessage(order) {
   const place = order.restaurant_name || 'the restaurant';
   switch (order.status) {
@@ -295,6 +472,7 @@ function formatSharedStatusMessage(order) {
   }
 }
 
+/** @param {SharedOrderData|null} order */
 function renderSharedOrderStatus(order) {
   const panel = $('#group-order-status');
   if (!order || sharedRole === 'participant') {
@@ -304,7 +482,7 @@ function renderSharedOrderStatus(order) {
     return;
   }
   const active = order.status !== 'DELIVERED' && order.status !== 'CANCELLED';
-  const label = STATUS_LABELS[order.status] || order.status;
+  const label = STATUS_LABELS[order.status ?? ''] || order.status;
   const heading = node('strong', `${order.group_code ? `Group ${order.group_code} · ` : 'Shared order · '}${label}`);
   const metaParts = [];
   if (order.restaurant_name) metaParts.push(order.restaurant_name);
@@ -327,6 +505,7 @@ function renderSharedOrderStatus(order) {
   panel.hidden = false;
 }
 
+/** @param {SharedOrderData} order */
 function ensureSharedOrderCard(order) {
   if (!order || !order.order_id) return;
   const message = order.message || formatSharedStatusMessage(order);
@@ -341,12 +520,18 @@ function ensureSharedOrderCard(order) {
   messages.scrollTop = messages.scrollHeight;
 }
 
+/**
+ * @param {string} [source]
+ * @param {number} [limit]
+ * @returns {string}
+ */
 function budgetLimitLabel(source, limit) {
   if (source === 'participant') return `your ₹${limit} budget`;
   if (source === 'host') return `the host’s ₹${limit} budget`;
   return `the ₹${limit} budget`;
 }
 
+/** @param {CartData} cart */
 function renderBudgetApproval(cart) {
   const panel = $('#budget-approval');
   const participantApproval = cart.budget_approval || null;
@@ -362,7 +547,7 @@ function renderBudgetApproval(cart) {
         node('p', `You approved ₹${participantApproval.cart_total} (₹${participantApproval.over_amount} over ${limitText}). The host can now place this order.`),
       );
     } else {
-      const button = node('button', 'Approve over budget', 'primary');
+      const button = /** @type {HTMLButtonElement} */ (node('button', 'Approve over budget', 'primary'));
       button.type = 'button';
       button.onclick = () => cartAction(async () => {
         await api('/api/group/approve-budget', 'POST', {});
@@ -394,6 +579,7 @@ function renderBudgetApproval(cart) {
   panel.className = 'budget-approval';
 }
 
+/** @param {CartData} cart */
 function renderCart(cart) {
   const previousRole=sharedRole;
   sharedRole=cart.shared_role||null;
@@ -433,10 +619,10 @@ function renderCart(cart) {
   const target = $('#cart');
   target.replaceChildren();
   itemCount = cart.items.reduce((total, item) => total + item.qty, 0);
-  $('#count').textContent = itemCount;
+  $('#count').textContent = String(itemCount);
   if (!itemCount) {
     const empty = node('div', undefined, 'empty');
-    const bag = node('img');
+    const bag = /** @type {HTMLImageElement} */ (node('img'));
     bag.alt = '';
     bag.src = '/bag.svg';
     empty.append(bag, node('strong', 'Your cart is empty'), node('p', 'Ask Genie to add something tasty.'));
@@ -446,7 +632,7 @@ function renderCart(cart) {
       const row = node('div', undefined, 'item');
       const details = node('div');
       const stepper = node('div', undefined, 'stepper');
-      stepper.append(stepButton(item, -1), node('span', item.qty), stepButton(item, 1));
+      stepper.append(stepButton(item, -1), node('span', String(item.qty)), stepButton(item, 1));
       details.append(node('strong', item.name), stepper);
       row.append(details, node('strong', '₹' + item.qty * item.price));
       target.append(row);
@@ -478,31 +664,36 @@ async function openGroup(){
   if(!$('#group-dialog').open)$('#group-dialog').showModal();
 }
 $('#group-open').onclick=openGroup;
-$('#group-retry').onclick=async()=>{const button=$('#group-retry');button.disabled=true;try{const result=await api('/api/group/join','POST',{token:groupToken});groupJoinState=result.role;groupJoinError='';await refresh();await openGroup();}catch(error){groupJoinError=error.message;await openGroup();}finally{button.disabled=false;}};
-$('#group-switch-confirm').onclick=async()=>{const button=$('#group-switch-confirm');button.disabled=true;try{const result=await api('/api/group/join','POST',{token:groupToken,switch_host:true});groupJoinState=result.role;groupJoinError='';await refresh();await openGroup();}catch(error){$('#group-status').textContent=error.message;}finally{button.disabled=false;}};
-$('#group-leave').onclick=async()=>{try{await api('/api/group/leave','POST',{});location.assign('/');}catch(error){$('#cart-error').textContent=error.message;}};
+$('#group-retry').onclick=async()=>{const button=$('#group-retry');button.disabled=true;try{const result=await api('/api/group/join','POST',{token:groupToken});groupJoinState=joinStateOf(result);groupJoinError='';await refresh();await openGroup();}catch(error){groupJoinError=errorText(error);await openGroup();}finally{button.disabled=false;}};
+$('#group-switch-confirm').onclick=async()=>{const button=$('#group-switch-confirm');button.disabled=true;try{const result=await api('/api/group/join','POST',{token:groupToken,switch_host:true});groupJoinState=joinStateOf(result);groupJoinError='';await refresh();await openGroup();}catch(error){$('#group-status').textContent=errorText(error);}finally{button.disabled=false;}};
+$('#group-leave').onclick=async()=>{try{await api('/api/group/leave','POST',{});location.assign('/');}catch(error){$('#cart-error').textContent=errorText(error);}};
 $('#group-share').onclick=async()=>{
   $('#group-guest').hidden=true;$('#group-switch').hidden=true;$('#group-retry').hidden=true;$('#group-host').hidden=false;$('#group-status').textContent='';
-  try{const result=await api('/api/group/create','POST',{});$('#group-link').value=`${location.origin}/#group=${result.token}`;await refresh();}catch(error){$('#group-status').textContent=error.message;}
+  try{const result=await api('/api/group/create','POST',{});$('#group-link').value=`${location.origin}/#group=${result.token}`;await refresh();}catch(error){$('#group-status').textContent=errorText(error);}
   $('#group-dialog').showModal();
 };
 $('#group-copy').onclick=async()=>{try{await navigator.clipboard.writeText($('#group-link').value);$('#group-status').textContent='Link copied.';}catch{$('#group-link').select();$('#group-status').textContent='Select and copy the link above.';}};
-$('#group-revoke').onclick=async()=>{try{await api('/api/group/revoke','POST',{});$('#group-link').value='';$('#group-status').textContent='Link disabled.';await refresh();}catch(error){$('#group-status').textContent=error.message;}};
+$('#group-revoke').onclick=async()=>{try{await api('/api/group/revoke','POST',{});$('#group-link').value='';$('#group-status').textContent='Link disabled.';await refresh();}catch(error){$('#group-status').textContent=errorText(error);}};
 $('#group-start').onclick=()=>{ $('#group-dialog').close(); input.focus(); };
 
-function showReview(preview, second = false, budgetApproved = false) {
-  const budgetStep = preview.over_budget && !budgetApproved && !second;
-  const heading = node('strong', budgetStep ? 'Go over your budget?' : second ? 'Confirm once more' : 'Review your order');
+/**
+ * @param {PreviewData} preview
+ */
+function showReview(preview) {
+  const step = preview.next_approval ?? 'confirm_order';
+  const budgetStep = step === 'approve_budget';
+  const confirmAgain = step === 'confirm_again';
+  const heading = node('strong', budgetStep ? 'Go over your budget?' : confirmAgain ? 'Confirm once more' : 'Review your order');
   const expiration = new Date(preview.expires).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
-  const details = node('p', '₹' + preview.total + ' · ' + preview.eta_minutes + ' min · Expires ' + expiration + (budgetStep ? ` · ₹${preview.total - preview.budget} over your ₹${preview.budget} budget. You will confirm the order separately.` : ''));
-  const approve = node('button', budgetStep ? 'Allow over budget' : second ? 'Confirm again' : 'Approve order', 'primary');
+  const details = node('p', '₹' + preview.total + ' · ' + preview.eta_minutes + ' min · Expires ' + expiration + (budgetStep ? ` · ₹${preview.total - (preview.budget ?? 0)} over your ₹${preview.budget} budget. You will confirm the order separately.` : ''));
+  const approve = node('button', budgetStep ? 'Allow over budget' : confirmAgain ? 'Confirm again' : 'Approve order', 'primary');
   approve.onclick = () => cartAction(async () => {
     const result = await tool('place_order', {
-      preview_id:preview.preview_id, approval:second ? 'approve again' : 'approve'
+      preview_id:preview.preview_id, approval:confirmAgain ? 'approve again' : 'approve'
     });
-    if (result.budget_approved) showReview(preview, false, true);
-    else if (result.second_confirmation_required) showReview(preview, true, true);
-    else {
+    if (result.budget_approved || result.second_confirmation_required) {
+      showReview({...preview, next_approval:result.next_approval});
+    } else {
       showOrder(result);
       await refresh();
     }
@@ -518,6 +709,7 @@ function showReview(preview, second = false, budgetApproved = false) {
 }
 $('#preview').onclick = () => cartAction(async () => showReview(await tool('preview_order', {})));
 
+/** @param {import('./order.js').OrderCardData} order */
 function showOrder(order) {
   $('#welcome').hidden = true;
   review.replaceChildren();
@@ -526,6 +718,7 @@ function showOrder(order) {
   messages.scrollTop = messages.scrollHeight;
   void refreshPreferences();
 }
+/** @param {OrderEventData} event */
 function addLiveOrderUpdate(event) {
   $('#welcome').hidden = true;
   const atEnd = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 64;
@@ -537,6 +730,7 @@ function addLiveOrderUpdate(event) {
   messages.append(element);
   if (atEnd) messages.scrollTop = messages.scrollHeight;
 }
+/** @param {OrderEventData} event */
 function handleOrderStatusEvent(event) {
   if (!event || !event.order_id || !event.status) return;
   if (event.shared) {
@@ -569,11 +763,12 @@ function handleOrderStatusEvent(event) {
   addLiveOrderUpdate(event);
 }
 function disconnectOrderStream() {
-  clearTimeout(orderStreamTimer);
+  if (orderStreamTimer !== null) clearTimeout(orderStreamTimer);
   orderStreamTimer = null;
   orderStreamAbort?.abort();
   orderStreamAbort = null;
 }
+/** @param {number} [backoffMs] */
 function connectOrderStream(backoffMs = 2000) {
   disconnectOrderStream();
   if (!token) return;
@@ -604,7 +799,7 @@ function connectOrderStream(backoffMs = 2000) {
 async function refreshPreferences() {
   if (!token) return;
   try {
-    const prefs = await api('/api/preferences');
+    const prefs = /** @type {{usual_orders?: UsualOrderData[]}} */ (await api('/api/preferences'));
     const existing = $('#usual-prompt');
     const usual = prefs.usual_orders?.find(entry => entry.available_now);
     if (!usual) {
@@ -627,6 +822,11 @@ async function refreshPreferences() {
     // Non-critical welcome enhancement; ignore transient fetch failures.
   }
 }
+/**
+ * @param {string} text
+ * @param {string} cls
+ * @returns {HTMLElement}
+ */
 function addMessage(text, cls) {
   $('#welcome').hidden = true;
   const element = node('div', text, 'message ' + cls);
@@ -634,33 +834,39 @@ function addMessage(text, cls) {
   messages.scrollTop = messages.scrollHeight;
   return element;
 }
-for (const button of document.querySelectorAll('[data-prompt]')) {
+for (const button of allButtons('[data-prompt]')) {
   button.onclick = () => {
     voice.discard();
-    input.value = button.dataset.prompt;
+    input.value = button.dataset.prompt ?? '';
     input.focus();
   };
 }
+/** @type {Record<string, string>} */
 const activity = {
   cancel_current_order:'Cancelling your order\u2026',
   get_usual_orders:'Checking your usual orders\u2026',
   get_current_order:'Checking your order…',
   suggest_by_weather:'Checking the weather…', suggest_by_time:'Finding ideas for right now…', search_restaurants:'Finding restaurants…', get_menu:'Checking the menu…',
-  view_cart:'Checking your cart…', add_to_cart:'Updating your cart…',
+  view_cart:'Checking your cart…', set_cart_item:'Updating your cart…',
   preview_order:'Preparing your review…', place_order:'Placing your order…',
   track_order:'Checking delivery status…', cancel_order:'Cancelling your order…'
 };
+/** @type {Record<string, string>} */
 const completed = {
   cancel_current_order:'Order cancelled',
   get_current_order:'Checked your order',
   get_usual_orders:'Checked your usual orders',
   suggest_by_weather:'Checked the weather', suggest_by_time:'Found ideas for right now', search_restaurants:'Checked nearby restaurants', get_menu:'Checked the menu',
-  view_cart:'Checked your cart', add_to_cart:'Cart updated',
+  view_cart:'Checked your cart', set_cart_item:'Cart updated',
   preview_order:'Order preview prepared', place_order:'Checkout processed',
   track_order:'Delivery status checked', cancel_order:'Order cancelled'
 };
 
+/**
+ * @param {Response} response
+ */
 async function* streamEvents(response) {
+  if (!response.body) throw new Error('Response stream is unavailable.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -669,7 +875,7 @@ async function* streamEvents(response) {
     if (done) break;
     buffer += decoder.decode(value, {stream:true});
     const blocks = buffer.split(/\r?\n\r?\n/);
-    buffer = blocks.pop();
+    buffer = blocks.pop() ?? '';
     for (const block of blocks) {
       const type = block.match(/^event: (.*)$/m)?.[1];
       const data = block.match(/^data: (.*)$/m)?.[1];
@@ -678,7 +884,10 @@ async function* streamEvents(response) {
   }
 }
 
-let chatAbort=null,voiceSubmission=false,voiceTurn=0;
+/** @type {AbortController|null} */
+let chatAbort=null;
+let voiceSubmission=false;
+let voiceTurn=0;
 voice.setHooks({
  interrupt(){voiceTurn++;chatAbort?.abort();},
  async transcript(text){const turn=voiceTurn;while(busy&&turn===voiceTurn)await new Promise(resolve=>setTimeout(resolve,30));if(turn!==voiceTurn||!voice.isActive())return;input.value=text;voiceSubmission=true;$('#chat-form').requestSubmit($('#send'));}
@@ -738,11 +947,11 @@ $('#chat-form').onsubmit = async event => {
             addMessage(value.result.error, 'error');
           }
           if (value.name === 'preview_order' && value.result.preview_id) showReview(value.result);
-          if (value.name === 'add_to_cart' && !value.result.error) review.replaceChildren();
+          if (value.name === 'set_cart_item' && !value.result.error) review.replaceChildren();
           await refresh();
           break;
         }
-        case 'confirmation': showReview(value.preview, !!value.second, !!(value.budget_approved ?? value.budgetApproved)); break;
+        case 'confirmation': showReview(value.preview); break;
         case 'order': showOrder(value); break;
         case 'review_cancelled': review.replaceChildren(); break;
         case 'notice': addMessage(value, 'activity'); break;
@@ -755,12 +964,12 @@ $('#chat-form').onsubmit = async event => {
       }
     }
   } catch (error) {
-    if(error.name!=='AbortError')addMessage(error.message, 'error');
+    if (!(error instanceof Error && error.name === 'AbortError')) addMessage(errorText(error), 'error');
   } finally {
     chatAbort=null;
     thinking.hidden = true;
     for (const status of pending.values()) status.textContent = 'No result received';
-    await refresh().catch(error => { $('#cart-error').textContent = error.message; });
+    await refresh().catch(error => { $('#cart-error').textContent = errorText(error); });
     noteActivity();
     busy = false;
     updateControls();

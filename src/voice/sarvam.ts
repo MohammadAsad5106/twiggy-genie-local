@@ -1,52 +1,38 @@
 import { SarvamAIClient } from 'sarvamai';
-
-const STT_KEYTERMS = [
-  'paneer',
-  'biryani',
-  'roti',
-  'naan',
-  'tikka',
-  'masala',
-  'dosa',
-  'samosa',
-  'rupees',
-];
-
-const TTS_SAMPLE_RATE = 24_000;
-const CONNECTION_TIMEOUT_SECONDS = 10;
+import {
+  CONNECTION_TIMEOUT_SECONDS,
+  PROVIDER_RECONNECT_ATTEMPTS,
+  STT_CONFIG,
+  TTS_CONFIG,
+  TTS_MODEL,
+  sarvamVoiceEndpoints,
+  type SarvamEndpointConfig,
+} from './sarvam-protocol.js';
 
 // Keep provider-specific configuration here, away from the browser and commerce code.
-export function createSarvam(apiKey: string) {
-  const client = new SarvamAIClient({ apiSubscriptionKey: apiKey, maxRetries: 0 });
+export function createSarvam(apiKey: string, config?: SarvamEndpointConfig) {
+  const client = new SarvamAIClient({
+    apiSubscriptionKey: apiKey,
+    maxRetries: PROVIDER_RECONNECT_ATTEMPTS,
+    baseUrl: sarvamVoiceEndpoints(config).socketOrigin,
+  });
   return {
     async connectTts(signal?: AbortSignal) {
       const socket = await client.textToSpeechStreaming.connect({
-        model: 'bulbul:v4-flash',
+        model: TTS_MODEL,
         send_completion_event: 'true',
-        reconnectAttempts: 0,
+        reconnectAttempts: PROVIDER_RECONNECT_ATTEMPTS,
         ...(signal ? { abortSignal: signal } : {}),
       });
       await socket.waitForOpen();
-      socket.configureConnection({
-        language_code: 'hi-IN',
-        speaker: 'shubh_enhi_ads',
-        speech_sample_rate: TTS_SAMPLE_RATE,
-        output_audio_codec: 'wav',
-      });
+      socket.configureConnection(TTS_CONFIG);
       return socket;
     },
     connectStt(signal: AbortSignal) {
       return client.speechToTextRealtimeStreaming.connect({
-        language_code: 'auto',
-        model: 'saaras:v4',
-        mode: 'translit',
-        keyterms: JSON.stringify(STT_KEYTERMS),
-        stream_type: 'balanced',
-        encoding: 'linear16',
-        sample_rate: '16000',
-        silence_duration_ms: '600',
+        ...STT_CONFIG,
         'Api-Subscription-Key': apiKey,
-        reconnectAttempts: 0,
+        reconnectAttempts: PROVIDER_RECONNECT_ATTEMPTS,
         connectionTimeoutInSeconds: CONNECTION_TIMEOUT_SECONDS,
         abortSignal: signal,
       });

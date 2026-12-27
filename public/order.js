@@ -6,6 +6,33 @@ const STAGES = [
   { key: 'DELIVERED', label: 'Delivered' },
 ];
 
+/**
+ * Order card payload from a placement response or an SSE order_status event.
+ * @typedef {object} OrderCardData
+ * @property {string} [order_id]
+ * @property {string} [status]
+ * @property {string} [message]
+ * @property {string} [group_code]
+ * @property {string} [restaurant_name]
+ * @property {boolean} [shared]
+ * @property {boolean} [is_group_order]
+ * @property {Array<{qty: number, name: string, price: number}>} [items]
+ * @property {number} [total]
+ * @property {number} [eta_minutes]
+ */
+
+/**
+ * Status update pushed into an existing card.
+ * @typedef {object} OrderCardEvent
+ * @property {string} [status]
+ * @property {string} [message]
+ */
+
+/**
+ * @param {Element} card
+ * @param {string} [status]
+ * @param {string} [message]
+ */
 function applyTrackerState(card, status, message) {
   const statusEl = card.querySelector('.order-card-status');
   const tracker = card.querySelector('.order-tracker');
@@ -37,6 +64,10 @@ function applyTrackerState(card, status, message) {
 }
 
 // Render only the details returned by the successful placement response.
+/**
+ * @param {OrderCardData} order
+ * @returns {HTMLElement}
+ */
 export function orderCard(order){
   const card=document.createElement('div');card.className='order-card';
   if(order.order_id)card.dataset.orderId=order.order_id;
@@ -61,6 +92,10 @@ export function orderCard(order){
   return card;
 }
 
+/**
+ * @param {Element} card
+ * @param {OrderCardEvent} event
+ */
 export function updateOrderCard(card, event) {
   applyTrackerState(card, event.status, event.message);
 }
