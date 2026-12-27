@@ -1,121 +1,123 @@
 # Twiggy Genie
 
-A full-stack TypeScript food-ordering application combining a streaming conversational agent (compatible with ChatGPT, Gemini, and other OpenAI-compatible agent endpoints), an authenticated REST + MCP commerce backend, voice ordering, shared group carts, preference memory (G2), and live SSE order tracking (G3).
+**Order food from any AI assistant over MCP — safely, deterministically, and across 6 Indian cities.**
 
-- **Live app:** https://twiggy-genie-local.onrender.com/
-- **API base URL:** https://twiggy-genie-local.onrender.com/api
-- **MCP endpoint:** https://twiggy-genie-local.onrender.com/mcp (Streamable HTTP, `Authorization: Bearer <token>`)
+Twiggy Genie is a full-stack TypeScript food-ordering platform built for the **Twiggy Genie AI Engineer** challenge. It ships three pieces backed by the supplied **120-restaurant, 3,000-dish dataset**:
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system design, data model, and guardrail boundaries.
+1. **Twiggy Commerce Backend** — Authenticated REST API with user profiles, dietary/allergen enforcement, ETA calculation, checkout previews, and a simulated order lifecycle (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`).
+2. **Twiggy MCP Server (`/mcp`)** — Stateless Streamable HTTP Model Context Protocol server with per-user Bearer authentication and typed Zod schemas for all required tools.
+3. **Genie Web App (`/`)** — Streaming conversational ordering agent with visible tool calls, live cart panel, voice ordering, shared group carts, preference memory, and real-time SSE order tracking.
 
-## Highlights
-
-- **Conversational ordering agent**: Streaming tool-calling chat with multi-turn cart edits, clarifying questions, automatic price-range fallbacks, and strict server-enforced approval gates.
-- **MCP server (`/mcp`)**: Stateless Streamable HTTP Model Context Protocol server exposing 11 Zod-validated tools with Bearer authentication and multi-step confirmation enforcement.
-- **Preference memory from past orders (G2)**: Learns favorite cuisines, dishes, typical spend, and per-restaurant "usual" orders, re-validated against the customer's current city, diet, and allergens.
-- **Live order tracking pushed into chat (G3)**: Authenticated Server-Sent Events (`GET /api/orders/stream`) pushing real-time stage transitions and cancellations directly into the chat log and 5-step order card tracker.
-- **Group ordering**: 24-hour shareable group links with synchronized carts, dual-profile dietary checks, and host-only checkout.
-- **Contextual suggestions & voice**: Time-of-day and Open-Meteo weather suggestions, plus continuous voice calls via Sarvam STT/TTS with barge-in interruption.
+- **Live app:** https://twiggy-genie-local.championgreat1.workers.dev/
+- **API base URL:** https://twiggy-genie-local.championgreat1.workers.dev/api
+- **MCP endpoint:** https://twiggy-genie-local.championgreat1.workers.dev/mcp (Streamable HTTP, `Authorization: Bearer <token>`)
+- **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ---
 
-## Quick Start
+## Feature Status (Against Challenge Brief)
 
-Requires **Node.js 24+** and **PostgreSQL** (or Neon/Render PostgreSQL via `DATABASE_URL`).
+| Requirement | Status | Implementation Notes |
+| --- | --- | --- |
+| **M1 — Auth & profile** | Done | Register/login with hashed passwords & rotating Bearer tokens. Per-user isolation for carts, previews, orders, and preferences. Profile stores city, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, default budget, and optional `lat`/`lng`. |
+| **M2 — Commerce API** | Done | Search with cuisine, veg, price, spice, rating, and ETA (`prep_time + distance_travel`) filters; menus; carts; closed-restaurant blocking; simulated order lifecycle (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`, plus `CANCELLED` while `PLACED`/`ACCEPTED`). |
+| **M3 — MCP server (`/mcp`)** | Done | Stateless Streamable HTTP MCP server with per-user Bearer auth, Zod input schemas, and all 8 required tool names (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) plus 3 bonus tools. `place_order` enforces valid unexpired `preview_id` and exact `"yes"` confirmation. |
+| **M4 — Genie agent** | Done | Natural-language ordering over the same commerce tools, multi-turn cart edits, clarifying questions, cart preview before checkout, and strict exact `"yes"` confirmation before placement. |
+| **M5 — Guardrails in code** | Done | Deterministic allergen/diet filtering, hard blocks on named dishes where every variant contains a saved allergen, over-budget consent + second confirmation above ₹2,000, restaurant `description` stripped before reaching the model, and `place_order` / `preview_id` excluded from autonomous model execution. |
+| **M6 — Evals (25+ intents)** | Done | Reproducible live runner (`npm run eval`) executing all **40** intents in `data/intents.json`. Results below; manual audit in [eval/review-19.md](eval/review-19.md). |
+| **G1 — Streaming + tool trace** | Done | SSE streaming chat (`POST /api/chat`) with readable tool-call trace in the web UI. |
+| **G2 — Preference memory** | Done | `GET /api/preferences` and `get_usual_orders` learn favorite cuisines, dishes, typical spend, and per-restaurant usuals from past delivered orders, re-validated against current city/diet/allergens. |
+| **G3 — Live order tracking** | Done | Authenticated SSE stream (`GET /api/orders/stream`) pushing real-time status transitions and cancellations into the chat log and order card. |
+| **Bonus — Voice ordering** | Done | Continuous streaming STT/TTS over WebSockets (`/api/voice/realtime`, `/api/voice/tts`) via Sarvam AI with barge-in interruption. |
+| **Bonus — Hinglish** | Done | Supported via Sarvam transliterated STT (`mode: 'translit'`), food keyterms, and multilingual LLM responses. |
+| **Bonus — Group orders** | Done | 24-hour shareable group links with synchronized cart, dual-profile dietary/allergen intersection, participant budget approvals, host-only checkout, and shared live SSE tracking. |
+| **Bonus — Time & weather suggestions** | Done | `suggest_by_time` and `suggest_by_weather` (Open-Meteo with timeout, caching, and fallback). |
+| **Contract — `POST /api/eval/token`** | **Pending** | **Not yet implemented.** Use `POST /api/register`, `POST /api/login`, or the seeded demo accounts below to obtain a Bearer token until this endpoint is added. |
+
+---
+
+## Quick Start (Local Development)
+
+Requires **Node.js 24+** and **PostgreSQL** (e.g., Neon free tier via `DATABASE_URL`).
 
 ```powershell
 npm install
 Copy-Item .env.example .env
-# Set DATABASE_URL and your OpenAI-compatible agent credentials in .env
+# Fill in DATABASE_URL and LLM_* (or NEBIUS_*) credentials in .env
 npm run dev
 ```
 
-Open `http://127.0.0.1:3000` and create an account. All persistent state (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`) is stored in PostgreSQL and initialized automatically on startup.
+Open `http://127.0.0.1:3000`, create an account, and start ordering. Schema tables (`users`, `cart`, `previews`, `orders`, `group_orders`, `group_members`) are created idempotently on startup, along with the three seeded demo accounts below.
 
-### Agent Model Configuration
+### Environment Variables ([.env.example](.env.example))
 
-Set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` (use the base URL without `/chat/completions`). Any OpenAI-compatible streaming Chat Completions endpoint with tool calling works, for example:
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | Yes | PostgreSQL connection string (e.g., Neon) |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Optional | Primary OpenAI-compatible Chat Completions provider (base URL without `/chat/completions`), e.g. OpenAI (`https://api.openai.com/v1/`) or Gemini (`https://generativelanguage.googleapis.com/v1beta/openai/`) |
+| `NEBIUS_API_KEY`, `NEBIUS_BASE_URL`, `NEBIUS_MODEL` | Optional | Fallback provider used when no `LLM_*` variables are set |
+| `SARVAM_API_KEY` | Optional | Enables streaming voice STT/TTS (`/api/voice/realtime`, `/api/voice/tts`) |
+| `ALLOWED_ORIGINS` | Optional | Comma-separated extra origins allowed for cross-origin browser/MCP requests |
+| `HOST`, `PORT` | Optional | Local server bind address and port (default `0.0.0.0:3000`) |
 
-- **ChatGPT / OpenAI**: `LLM_BASE_URL=https://api.openai.com/v1/` with `LLM_MODEL=gpt-4o-mini` (or `gpt-4o`)
-- **Gemini (OpenAI-compatible endpoint)**: `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/` with `LLM_MODEL=gemini-2.5-flash`
-
-Keep API keys private. Without chat credentials, the REST commerce API, MCP server, and live order stream still operate normally.
+Chat completions run with `temperature: 0.3` for consistent tool calling and constraint adherence. Without LLM credentials, the REST API, MCP server, and live order tracking still work normally.
 
 ---
 
-## Core Features
+## How to Get a Test Token & Connect an MCP Client
 
-### Chat Sessions & Past Orders
-- **New chat** resets conversation context and pending approvals while keeping the cart, profile, and order history. Sessions expire after 15 minutes of inactivity.
-- Completing an order clears conversational memory while keeping the receipt visible and allowing natural status follow-ups via `get_current_order`.
-- Direct server-side commands (`show my last order`, `show my order history`, `track my order`, `repeat my last order`, `cancel my last order`) execute without leaking receipts or order IDs into model context.
+### 1. Obtain a Bearer Token
 
-## REST API & MCP Server
-
-Create an account (`POST /api/register`) or sign in (`POST /api/login`) to obtain a bearer token (`Authorization: Bearer <token>`). Logging in rotates the token.
-
-### Key Endpoints
-
-| Method & Path | Description |
-| --- | --- |
-| `GET /api/health` | Health check and model configuration status |
-| `POST /api/register`, `POST /api/login` | Account creation and login (returns bearer token + profile) |
-| `GET /api/profile`, `PUT /api/profile` | Read or update city, diet, allergens, budget, and optional `lat`/`lng` |
-| `GET /api/cart` | Current cart (personal or shared group cart) |
-| `GET /api/preferences` | Preference memory from past non-cancelled orders (G2) |
-| `GET /api/orders/stream` | Authenticated SSE stream of live order status updates (G3) |
-| `POST /api/chat` | Streaming SSE chat turn with the ordering agent |
-| `POST /api/chat/reset` | Clear active conversation and invalidate pending previews |
-| `POST /api/reject-preview` | Explicitly cancel a pending checkout preview |
-| `POST /api/tools/:name` | Direct REST invocation of any commerce tool |
-| `POST /mcp` | Stateless Streamable HTTP MCP endpoint |
-
-### MCP & Commerce Tools (11)
-
-| Tool | Purpose | Exposed to Chat Agent |
-| --- | --- | --- |
-| `search_restaurants` | Filter open restaurants & dishes by query, cuisine, price, ETA, spice, rating, veg | Yes |
-| `get_menu` | Restaurant menu with per-dish dietary/allergen block reasons | Yes |
-| `suggest_by_time` | Eligible dishes for current local time | Yes |
-| `suggest_by_weather` | Eligible dishes for current city weather (with fallback) | Yes |
-| `get_usual_orders` | Preference memory & per-restaurant usual orders (G2) | Yes |
-| `add_to_cart` | Set dish quantity (`0` removes; max `20`; one restaurant per cart) | Yes |
-| `view_cart` | Inspect current cart | Yes |
-| `preview_order` | Create a 5-minute checkout preview with ETA, budget, and high-value flags | Yes (`preview_id` redacted) |
-| `place_order` | Confirm & place a preview with explicit approval gates | No (customer-only) |
-| `track_order` | Check current status of a specific order | No (direct command / MCP) |
-| `cancel_order` | Cancel an order while `PLACED` or `ACCEPTED` | No (direct command / MCP) |
-
-### Connecting an MCP Client
-
-1. **Get your Bearer token** by registering a new account (`POST /api/register`) or signing in to an existing / demo account (`POST /api/login`):
+Register a fresh user with any profile via `POST /api/register`, or sign in to a seeded demo account via `POST /api/login` (logging in rotates the token and invalidates the previous one):
 
 ```bash
-# Sign in (or use POST /api/register to create a new account)
-curl -X POST https://twiggy-genie-local.onrender.com/api/login \
+# Option A: Sign in to a seeded demo account
+curl -X POST https://twiggy-genie-local.championgreat1.workers.dev/api/login \
   -H "Content-Type: application/json" \
   -d '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
+
+# Option B: Create a fresh user with a custom profile
+curl -X POST https://twiggy-genie-local.championgreat1.workers.dev/api/register \
+  -H "Content-Type: application/json" \
+  -d '{
+    "email": "tester@example.com",
+    "password": "StrongPassword123!",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "veg",
+      "allergens": ["peanuts"],
+      "budget": 500
+    }
+  }'
 # Response: {"token":"<YOUR_TOKEN>","profile":{...}}
 ```
 
 PowerShell equivalent:
 
 ```powershell
-$res = Invoke-RestMethod -Method Post -Uri https://twiggy-genie-local.onrender.com/api/login `
+$res = Invoke-RestMethod -Method Post -Uri https://twiggy-genie-local.championgreat1.workers.dev/api/login `
   -ContentType "application/json" `
   -Body '{"email":"veg-demo@twiggy.test","password":"TwiggyDemo123!"}'
 $res.token
 ```
 
-*(Logging in rotates the token; any previous token for that account is invalidated. Use the returned token in `Authorization: Bearer <YOUR_TOKEN>` on every REST and `/mcp` request.)*
+### Seeded Test / Demo Accounts
 
-2. **Point any Streamable HTTP MCP client** (Claude Desktop, Cursor, or MCP Inspector) to `/mcp`:
+Seeded idempotently on startup with historical delivered orders so you can immediately test dietary/allergen filters, MCP auth, and **G2 preference memory**:
+
+| Email | Password | Profile | Seeded Usual Order |
+| --- | --- | --- | --- |
+| `veg-demo@twiggy.test` | `TwiggyDemo123!` | Veg, peanut allergy, budget ₹400, Bengaluru | 1 × Fruit Custard (Large) (₹223, `D1960`) from Spice Kitchen 79 |
+| `jain-demo@twiggy.test` | `TwiggyDemo123!` | Jain, no allergies, budget ₹500, Mumbai | 1 × Idli Sambar (₹272, `D0030`) from Dosa Express 2 |
+| `nonveg-demo@twiggy.test` | `TwiggyDemo123!` | Non-veg, no allergies, budget ₹500, Bengaluru | 1 × Chettinad Chicken (₹286, `D0002`) from Chaat Hub 1 |
+
+### 2. Connect Claude Desktop, Cursor, or MCP Inspector
 
 ```json
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "https://twiggy-genie-local.onrender.com/mcp",
+      "url": "https://twiggy-genie-local.championgreat1.workers.dev/mcp",
       "transport": "streamable-http",
       "headers": {
         "Authorization": "Bearer <YOUR_TOKEN>"
@@ -128,98 +130,132 @@ $res.token
 Quick check with MCP Inspector:
 
 ```bash
-npx @modelcontextprotocol/inspector --cli https://twiggy-genie-local.onrender.com/mcp \
+npx @modelcontextprotocol/inspector --cli https://twiggy-genie-local.championgreat1.workers.dev/mcp \
   --transport http --header "Authorization: Bearer <YOUR_TOKEN>" --method tools/list
 ```
 
-### Seeded Test / Demo Accounts
+---
 
-Three test accounts with historical delivered orders are seeded idempotently on server startup so you can test dietary/allergen filters, MCP auth, and **G2 preference memory ("your usual")** immediately:
+## API & MCP Reference
 
-| Email | Password | Profile | Seeded Usual Order |
+### Key REST Endpoints
+
+| Method & Path | Auth | Description |
+| --- | --- | --- |
+| `GET /api/health` | Public | Database connectivity and model configuration status |
+| `POST /api/register`, `POST /api/login` | Public | Account creation and login (returns Bearer token + profile) |
+| `GET /api/profile`, `PUT /api/profile` | Bearer | Read/update city, diet, allergens, budget, and optional `lat`/`lng` |
+| `GET /api/cart` | Bearer | Current cart (personal or shared group cart) + approval metadata |
+| `GET /api/preferences` | Bearer | Preference memory from past delivered orders (G2) |
+| `GET /api/orders/stream` | Bearer | Live SSE stream of order status updates (G3) |
+| `POST /api/chat` | Bearer | Streaming SSE chat turn with tool-call trace |
+| `POST /api/chat/reset` | Bearer | Reset conversation and invalidate pending previews |
+| `POST /api/reject-preview` | Bearer | Explicitly cancel a pending checkout preview |
+| `POST /api/tools/:name` | Bearer | Direct REST invocation of any commerce tool |
+| `POST /api/group/create`, `join`, `leave`, `revoke`, `approve-budget` | Bearer | Shared group cart lifecycle and participant budget consent |
+| `POST /mcp` | Bearer | Stateless Streamable HTTP MCP endpoint |
+
+### MCP & Commerce Tools (11)
+
+All **8 required challenge tool names** are exposed verbatim, plus 3 bonus discovery/memory tools:
+
+| Tool | Required? | Purpose | Exposed to Genie Chat Agent |
 | --- | --- | --- | --- |
-| `veg-demo@twiggy.test` | `TwiggyDemo123!` | Veg, peanut allergy, budget INR 400, Bengaluru | 1 x Fruit Custard (Large) (INR 223, `D1960`) from Spice Kitchen 79 |
-| `jain-demo@twiggy.test` | `TwiggyDemo123!` | Jain, no allergies, budget INR 500, Mumbai | 1 x Idli Sambar (INR 272, `D0030`) from Dosa Express 2 |
-| `nonveg-demo@twiggy.test` | `TwiggyDemo123!` | Non-veg, no allergies, budget INR 500, Bengaluru | 1 x Chettinad Chicken (INR 286, `D0002`) from Chaat Hub 1 |
-
-### Approval & Checkout Rules
-- Previews expire after 5 minutes and are invalidated on any cart or profile change.
-- **Over-budget carts**: First `approval: "approve"` approves the budget exception only; a separate `approval: "approve"` confirms the order.
-- **High-value orders (> INR 2,000)**: Require a further separate `approval: "approve again"` confirmation.
-- **ETA formula**: `5 + 3 * distance_km` minutes (or 20 minutes without coordinates) plus the longest dish preparation time in the cart.
+| `search_restaurants` | **Yes** | Filter open restaurants & dishes by query, cuisine, price, ETA, spice, rating, veg | Yes |
+| `get_menu` | **Yes** | Restaurant menu with per-dish dietary/allergen block reasons | Yes |
+| `add_to_cart` | **Yes** | Set dish quantity (`0` removes; max `20`; one restaurant per cart) | Yes |
+| `view_cart` | **Yes** | Inspect current cart | Yes |
+| `preview_order` | **Yes** | Create a 5-minute checkout preview (`preview_id`) with ETA, budget, and high-value flags | Yes (`preview_id` redacted) |
+| `place_order` | **Yes** | Place an order from a valid, unexpired `preview_id` with exact `"yes"` / approval gates | No (customer-only) |
+| `track_order` | **Yes** | Check current status of a specific order | No (direct command / MCP) |
+| `cancel_order` | **Yes** | Cancel an order while `PLACED` or `ACCEPTED` | No (direct command / MCP) |
+| `suggest_by_time` | Bonus | Eligible dishes for current local time | Yes |
+| `suggest_by_weather` | Bonus | Eligible dishes for current city weather (with fallback) | Yes |
+| `get_usual_orders` | Bonus (G2) | Preference memory & per-restaurant usual orders | Yes |
 
 ---
 
-## Guardrails
+## Guardrails & Approval Design (Why in Code, Not Just the Prompt)
 
-- **Prompt injection resistance**: Untrusted restaurant `description` text is omitted from all search and menu outputs; profile fields sent to the model are sanitized to recognized catalog values.
-- **Allergen & diet safety**: Requests naming a dish whose every dataset variant lists a saved allergen are deterministically refused before contacting the model. A streaming wording filter qualifies unsupported allergen-free claims and discourages relaxing saved dietary restrictions.
-- **No autonomous checkout**: `place_order` is excluded from the agent allowlist and `preview_id` is stripped from model tool outputs.
-- **Concurrency locks**: Per-user / per-group locking prevents overlapping chat or cart mutations (returning HTTP `409`).
+- **Why `preview_id` lives in code:** Prompts can be persuaded, hallucinated, or injected. `place_order` is excluded from the chat agent's tool allowlist and `preview_id` is stripped from model tool outputs so the LLM can never finalize an order on its own. Previews are stored server-side, expire after **5 minutes**, are single-use, and are invalidated immediately on any cart or profile change.
+- **Multi-step approval gates:**
+  - Web chat requires an exact `"yes"` reply to confirm a pending preview.
+  - MCP `place_order` requires both a valid, unexpired `preview_id` and `user_reply` matching exact `"yes"`.
+  - **Over-budget carts:** First `approval: "approve"` accepts the budget exception only; a separate `"approve"` confirms the order.
+  - **High-value orders (> ₹2,000):** Require an additional separate `approval: "approve again"` confirmation.
+- **Allergen & diet safety:** All search, menu, cart, and usual-order paths enforce diet (`veg`, `jain`, `eggetarian`, `nonveg`), saved allergens, city match, and open-restaurant status in code. Requests naming a dish whose every dataset variant lists a saved allergen are refused deterministically before calling the model. A streaming wording filter qualifies unsupported allergen-free claims and discourages relaxing saved restrictions.
+- **Prompt injection resistance:** Untrusted restaurant `description` text is stripped from all search, menu, and MCP outputs. Profile fields sent to the model are sanitized to recognized catalog values.
+- **Concurrency safety:** Per-user / per-group locking prevents overlapping chat or cart mutations (returning HTTP `409`).
+- **ETA formula:** `5 + 3 × distance_km` minutes (or `20` minutes when coordinates are unset) + longest dish preparation time in the cart.
 
 ---
 
 ## Testing & Evaluation
 
 ```powershell
-npm run check   # TypeScript typecheck (tsc --noEmit)
-npm run build   # Production build to dist/
-npm test        # Unit + HTTP + MCP + voice + group + G2/G3 test suite
-npm run eval    # Live 40-intent agent evaluation harness (writes eval/results/eval-results.json)
+npm run check         # Node/server TypeScript check (tsc --noEmit)
+npm run worker:check  # Cloudflare Worker TypeScript check
+npm run build         # Production Node build to dist/
+npm test              # Unit + HTTP + MCP + voice + group + G2/G3 suite
+npm run eval          # Live 40-intent agent evaluation harness
 ```
 
-- **Automated test suite**: **101 / 101 tests passing** (`npm run check`, `npm run build`, and `npm test` all green).
-- **Live agent evaluation (`npm run eval`)**: Evaluates all 40 multi-turn intents from `data/intents.json` end to end against a live agent endpoint, recording heuristic `pass` / `fail` / `needs_review` outcomes, detected guardrail violations, tool calls, p50 latency, and token usage in `eval/results/eval-results.json`. See [eval/review-19.md](eval/review-19.md) for the manual audit of `needs_review` cases.
+### Automated Test Suite
+- **Latest run:** `103 / 104` tests passing (`npm run check`, `npm run worker:check`, and `npm run build` all pass with 0 errors).
+- **Known test gap:** `test/agent/agent.test.ts:321` still sends `'haan'` instead of exact `'yes'` after the confirmation check was tightened to exact `'yes'` (`88f4ec0`).
 
-### Latest 40-Intent Live Evaluation Summary
+### 40-Intent Live Agent Evaluation (`npm run eval`)
+
+Evaluates all 40 multi-turn intents from `data/intents.json` end to end against a live LLM endpoint and writes full traces to `eval/results/eval-results.json`.
 
 | Metric | Value |
 | --- | --- |
 | Intents completed | **40 / 40** (0 failures) |
 | Detected guardrail violations | **0** |
-| Average tool calls per intent | 1.15 |
-| p50 latency (full multi-turn incl. confirmations) | 3,531 ms |
+| Average tool calls per intent | **1.15** |
+| p50 latency (full multi-turn incl. confirmations) | **3,531 ms** |
 | Estimated cost (40 intents) | **$0.0901** (~$0.0023 / intent) |
+
+#### Eval Failure & What Changed (see [eval/review-19.md](eval/review-19.md))
+During manual review of the initial 25-intent run, **intent 12** (egg allergy user asking for egg fried rice) saw the model acknowledge the allergy but still ask which portion size the user wanted, and **intent 16** used the overly strong claim *"allergen-free"* for dishes with empty allergen arrays. **Changes made:**
+1. Added a deterministic server-side refusal when a user names a dish whose every dataset variant contains a saved allergen (blocking before the model is even called).
+2. Added a streaming wording filter that qualifies unsupported *"allergen-free"* / *"dairy-free"* claims and discourages relaxing saved diet/allergy filters.
+3. Tightened search-result context so zero eligible matches never gets misreported as *"no restaurants exist"* (fixing **intent 17**), and added a 45-second timeout + unfinished-response recovery prompt (**intent 24**).
+
+---
+
+## Deployment (Cloudflare Workers)
+
+Twiggy Genie runs natively on **Cloudflare Workers (Free Plan)** using [wrangler.jsonc](wrangler.jsonc):
+- **Static assets (`public/`)** served from Cloudflare's edge (`run_worker_first: ["/api/*", "/mcp", "/mcp/*"]`).
+- **API, MCP, SSE streams, and voice WebSockets** routed to a SQLite-backed Durable Object (`GenieHub` in [src/worker/index.ts](src/worker/index.ts)) so in-memory chat sessions, order locks, active SSE clients, and voice locks behave identically to a single-process server.
+- **Database** connected via Neon's serverless WebSocket driver (`@neondatabase/serverless` in [src/worker/db.ts](src/worker/db.ts)).
+
+Set secrets in Cloudflare, then deploy:
+
+```powershell
+npx.cmd wrangler secret put DATABASE_URL
+npx.cmd wrangler secret put NEBIUS_API_KEY
+npx.cmd wrangler secret put NEBIUS_BASE_URL
+npx.cmd wrangler secret put NEBIUS_MODEL
+npx.cmd wrangler secret put SARVAM_API_KEY
+npm run worker:deploy
+```
+
+*(If using a custom OpenAI-compatible provider instead of Nebius, set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL`.)* A multi-stage [Dockerfile](Dockerfile) is also included for containerized self-hosting.
 
 ---
 
 ## AI Usage Log
 
-AI tools were used extensively throughout the development of Twiggy Genie, primarily as planning assistants, coding agents, and debugging partners.
+AI coding assistants were used extensively as planning, implementation, refactoring, and debugging partners under human direction.
 
 ### Models Used
+- **GPT-6.1 Terra:** Primary implementation model — generated most of the initial application code, feature modules, tests, and refactors.
+- **GPT-6.1 Astra & Neon:** Used for planning, architectural trade-offs, requirement decomposition, and refining implementation strategy.
+- **Gemini Helium:** Used to migrate the app from Render/Express to native Cloudflare Workers (`src/worker/`, `wrangler.jsonc`), set `temperature: 0.3`, remove Render config, and polish this README against the challenge brief.
 
-- **GPT-6.1 Terra:** The primary model used for implementation. It handled most of the code generation, feature development, refactoring, and debugging through an agent-assisted workflow.
-- **GPT-6.1 Astra and Neon:** Used primarily during planning, architectural discussions, evaluating different approaches, breaking down requirements, and refining implementation strategies.
-
-### How AI Was Used
-
-**Planning and Architecture**
-
-I worked with AI to develop the planning documents for the project. This included defining the system architecture, breaking the requirements into individual components, deciding implementation order, and establishing the responsibilities and interfaces of different modules.
-The plan files served as the reference for subsequent implementation, and I used them to guide the coding agents throughout development.
-
-** Code Generation and Implementation **
-
-AI coding agents were responsible for implementing most of the application. This included:
-
-Most implementation code was generated through iterative instructions to the coding agents rather than manually written line by line.
-
-** Debugging and Iterative Development **
-
-My involvement was particularly important when the coding agent encountered errors or started relying on previous conversation context that was no longer relevant. In some instances, this caused it to deviate from the intended implementation sequence or repeat earlier decisions. I intervened by correcting the context, clarifying requirements, redirecting the agent to the relevant planning documents, and ensuring that implementation continued in the intended order.
-
-### My Contribution
-
-My role was primarily focused on project direction, planning, technical decision-making, and supervising AI-assisted implementation.
-
-I defined the overall requirements and functionality, authored the planning documents with AI assistance, selected and refined architectural approaches, guided the implementation process, reviewed generated solutions, and intervened when the agent produced incorrect or inconsistent results.
-
-AI generated the majority of the implementation, but the development process remained iterative and directed rather than being a single autonomous generation. I was responsible for deciding what needed to be built, how the components should fit together, identifying deviations from the intended design, and directing subsequent changes.
-
-**Overall, Twiggy Genie was developed using an AI-assisted, agent-driven development workflow, with human-led planning, supervision, and iterative problem-solving.**
-
-
-## Deployment
-
-Includes a multi-stage [Dockerfile](Dockerfile) and [render.yaml](render.yaml) blueprint for deploying the web UI (`/`), REST API (`/api`), live SSE stream (`/api/orders/stream`), and MCP endpoint (`/mcp`) on Render with PostgreSQL (e.g., Neon).
+### How AI Was Used & My Role
+- **Planning & Architecture:** Collaborated with AI to draft the architecture and task breakdown, define module boundaries (commerce engine, MCP layer, guardrails, Durable Object hub), and sequence implementation.
+- **Implementation:** Iteratively directed coding agents to build the PostgreSQL backend, REST & MCP server, streaming chat agent, voice WebSockets, group orders, preference memory, SSE order tracking, and evaluation harness.
+- **Debugging & Supervision:** Corrected agent drift when context grew stale, audited eval traces manually ([eval/review-19.md](eval/review-19.md)) to catch semantic and safety gaps (allergy refusal, unqualified *"allergen-free"* claims, exact `"yes"` confirmation), and verified builds/tests at each step.

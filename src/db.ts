@@ -158,7 +158,7 @@ export function createMemoryDatabase(): Database {
 export function createDatabase(connectionString?: string): Database {
   const target = connectionString ?? process.env.DATABASE_URL?.trim();
   if (!target) {
-    throw new Error('DATABASE_URL is required (set a PostgreSQL connection string, e.g. from Neon or Render).');
+    throw new Error('DATABASE_URL is required (set a PostgreSQL connection string, e.g. from Neon).');
   }
   if (target === ':memory:') {
     return createMemoryDatabase();
