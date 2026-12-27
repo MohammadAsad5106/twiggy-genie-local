@@ -349,6 +349,7 @@ async function buildCompletionBody(
     messages: [{ role: 'system', content: systemContent }, ...wireMessages],
     tools: TOOL_DEFINITIONS,
     tool_choice: 'auto',
+    temperature: 0.3,
     stream: true,
     ...extras,
   };

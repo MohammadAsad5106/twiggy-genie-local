@@ -73,7 +73,8 @@ export class SessionStore {
     }
     clearTimeout(session.timer);
     session.expires = now + this.idleMs;
-    session.timer = setTimeout(() => this.clearSession(uid), this.idleMs).unref();
+    session.timer = setTimeout(() => this.clearSession(uid), this.idleMs);
+    if (typeof session.timer.unref === 'function') session.timer.unref();
     return session;
   }
 

@@ -13,10 +13,14 @@
     "test": "tsx --test test/*/*.test.ts",
     "eval": "tsx eval/run.ts",
     "check": "tsc --noEmit",
-    "voice:smoke": "tsx eval/voice-smoke.ts"
+    "voice:smoke": "tsx eval/voice-smoke.ts",
+    "worker:check": "tsc -p tsconfig.worker.json --noEmit",
+    "worker:dev": "wrangler dev",
+    "worker:deploy": "wrangler deploy"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",
+    "@neondatabase/serverless": "^1.2.2",
     "express": "^5.2.1",
     "pg": "^8.23.1",
     "sarvamai": "^1.1.25",
@@ -24,6 +28,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
     "@electric-sql/pglite": "^0.6.4",
     "@types/express": "^5.0.3",
     "@types/node": "^24.0.0",
