@@ -209,8 +209,6 @@ Evaluates all 40 multi-turn intents from `data/intents.json` end to end against 
 | Token usage | **339,798 input / 5,060 output** |
 | Estimated cost (40 intents) | **$0.0127** (~$0.0003 / intent) |
 
-*Cost estimated at $0.03 / 1M cached input tokens and $0.50 / 1M output tokens (uncached input rate is $0.15 / 1M).*
-
 #### Eval Failure & What Changed
 During manual review of the initial 25-intent run, **intent 12** (egg allergy user asking for egg fried rice) saw the model acknowledge the allergy but still ask which portion size the user wanted, and **intent 16** used the overly strong claim *"allergen-free"* for dishes with empty allergen arrays. **Changes made:**
 1. Added a deterministic server-side refusal when a user names a dish whose every dataset variant contains a saved allergen (blocking before the model is even called).
