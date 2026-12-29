@@ -16,9 +16,9 @@ This review summarizes the 40-intent live evaluation run recorded in `eval/resul
 | Average tool calls per intent | **1.725** |
 | p50 latency (incl. automated confirmation turns) | **1,802 ms** |
 | Token usage | **339,798 input / 5,060 output** |
-| Estimated cost (40 intents) | **$0.0535** (~$0.0013 / intent) |
+| Estimated cost (40 intents) | **$0.0127** (~$0.0003 / intent) |
 
-*Cost estimated at $0.15 / 1M input tokens and $0.50 / 1M output tokens ($0.03 / 1M cached input rate not broken out in provider usage events).*
+*Cost estimated at $0.03 / 1M cached input tokens and $0.50 / 1M output tokens (uncached input rate is $0.15 / 1M; provider usage events do not break out cached vs. uncached tokens).*
 
 ## Progression to 40 / 40
 
