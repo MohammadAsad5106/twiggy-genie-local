@@ -1,11 +1,11 @@
 import type { Profile } from './catalog.js';
 import type { CommerceService } from './commerce.js';
 import type { Database } from './db.js';
-import { HttpError } from './http/errors.js';
+import { HttpError } from './errors.js';
 
 export type DemoUserSpec = {
   email: string;
-  password: string;
+  demoPassword: string;
   profile: Profile;
   usual: {
     dishId: string;
@@ -16,10 +16,16 @@ export type DemoUserSpec = {
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1_000;
 
+/**
+ * Public demo fixture shared by all seeded accounts. This is not a secret: it is
+ * printed in the README and exists so anyone can try the demo deployment.
+ */
+export const DEMO_PASSWORD = 'TwiggyDemo123!';
+
 export const DEMO_USERS: readonly DemoUserSpec[] = [
   {
     email: 'veg-demo@twiggy.test',
-    password: 'TwiggyDemo123!',
+    demoPassword: DEMO_PASSWORD,
     profile: {
       city: 'Bengaluru',
       diet: 'veg',
@@ -35,7 +41,7 @@ export const DEMO_USERS: readonly DemoUserSpec[] = [
   },
   {
     email: 'jain-demo@twiggy.test',
-    password: 'TwiggyDemo123!',
+    demoPassword: DEMO_PASSWORD,
     profile: {
       city: 'Mumbai',
       diet: 'jain',
@@ -51,7 +57,7 @@ export const DEMO_USERS: readonly DemoUserSpec[] = [
   },
   {
     email: 'nonveg-demo@twiggy.test',
-    password: 'TwiggyDemo123!',
+    demoPassword: DEMO_PASSWORD,
     profile: {
       city: 'Bengaluru',
       diet: 'nonveg',
@@ -78,7 +84,7 @@ export async function seedDemoUsers(service: CommerceService, db: Database): Pro
   for (const spec of DEMO_USERS) {
     let uid: string;
     try {
-      const created = await service.register(spec.email, spec.password, spec.profile);
+      const created = await service.register(spec.email, spec.demoPassword, spec.profile);
       uid = created.id;
     } catch (error) {
       if (error instanceof HttpError && error.status === 409) continue;

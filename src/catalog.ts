@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { HttpError, isPlainObject } from './http/errors.js';
+import { z } from 'zod';
+import { formatZodError, HttpError, isPlainObject } from './errors.js';
 import { normalizeSearchTerm } from './search-policy.js';
 
 export const DIETS = ['veg', 'jain', 'eggetarian', 'nonveg'] as const;
@@ -65,6 +65,38 @@ export type Catalog = {
   knownAllergens: readonly string[];
 };
 
+// Catalogue JSON is loaded from disk (Node) or a bundled module (Worker) and
+// then parsed, so both loaders rely on these row schemas to reject a bad
+// dataset at startup instead of trusting a type assertion.
+const restaurantRowSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  city: z.string(),
+  cuisine: z.string(),
+  description: z.string(),
+  lat: z.number(),
+  lng: z.number(),
+  rating: z.number(),
+  is_open: z.boolean(),
+});
+
+const dishRowSchema = z.object({
+  id: z.string(),
+  restaurant_id: z.string(),
+  name: z.string(),
+  veg_type: z.enum(['veg', 'egg', 'nonveg']),
+  jain_friendly: z.boolean(),
+  allergens: z.array(z.string()),
+  price: z.number(),
+  prep_minutes: z.number(),
+  spice_level: z.number(),
+});
+
+const catalogRowsSchema = z.object({
+  restaurants: z.array(restaurantRowSchema),
+  dishes: z.array(dishRowSchema),
+});
+
 export type SearchQuery = {
   query?: string;
   city?: string;
@@ -121,7 +153,15 @@ export function parseJson<T>(raw: string, context: string): T {
   }
 }
 
+function validateCatalogRows(restaurants: readonly Restaurant[], dishes: readonly Dish[]): void {
+  const parsed = catalogRowsSchema.safeParse({ restaurants, dishes });
+  if (!parsed.success) {
+    throw new HttpError(500, `Invalid catalog data: ${formatZodError(parsed.error)}`);
+  }
+}
+
 export function buildCatalog(restaurants: readonly Restaurant[], dishes: readonly Dish[]): Catalog {
+  validateCatalogRows(restaurants, dishes);
   const restaurantsById = new Map<string, Restaurant>();
   for (const restaurant of restaurants) {
     restaurantsById.set(restaurant.id, restaurant);
@@ -152,22 +192,6 @@ export function buildCatalog(restaurants: readonly Restaurant[], dishes: readonl
     dishGroups,
     knownAllergens: [...allergenSet],
   };
-}
-
-let defaultCatalog: Catalog | null = null;
-
-export function loadDefaultCatalog(): Catalog {
-  if (!defaultCatalog) {
-    const restaurantsRaw = readFileSync(new URL('../data/restaurants.json', import.meta.url), 'utf8');
-    const dishesRaw = readFileSync(new URL('../data/dishes.json', import.meta.url), 'utf8');
-    const restaurants = parseJson<unknown>(restaurantsRaw, 'restaurants catalog');
-    const dishes = parseJson<unknown>(dishesRaw, 'dishes catalog');
-    if (!Array.isArray(restaurants) || !Array.isArray(dishes)) {
-      throw new HttpError(500, 'Catalog files must contain JSON arrays');
-    }
-    defaultCatalog = buildCatalog(restaurants as Restaurant[], dishes as Dish[]);
-  }
-  return defaultCatalog;
 }
 
 // Descriptions are untrusted free text and are not needed to search or order.
@@ -240,6 +264,16 @@ export function blockReason(profile: Profile, dish: Dish): string | null {
   return matchedAllergen ? `Contains listed allergen: ${matchedAllergen}` : null;
 }
 
+/** City names compare trimmed and case-insensitively everywhere they gate a request. */
+export function sameCity(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** A cart total is over budget only when a positive budget is configured. */
+export function isOverBudget(total: number, budget: number | null | undefined): boolean {
+  return budget != null && total > budget;
+}
+
 function extractQueryWords(query: string): string[] {
   return query
     .toLowerCase()
@@ -268,7 +302,7 @@ function matchesPriceAndSpice(dish: Dish, profile: Profile, filters: SearchQuery
 
 function matchesRestaurant(restaurant: Restaurant, targetCity: string, cuisine: string, filters: SearchQuery): boolean {
   if (!restaurant.is_open) return false;
-  if (restaurant.city.toLowerCase() !== targetCity) return false;
+  if (!sameCity(restaurant.city, targetCity)) return false;
   if (cuisine && !restaurant.cuisine.toLowerCase().includes(cuisine)) return false;
   return filters.min_rating == null || restaurant.rating >= filters.min_rating;
 }
@@ -289,29 +323,58 @@ function matchesDish(
   return filters.max_eta_minutes == null || dish.prep_minutes + travelMinutes <= filters.max_eta_minutes;
 }
 
+type SearchCriteria = {
+  words: string[];
+  cuisine: string;
+  targetCity: string;
+  minSpice: number | undefined;
+};
+
+function resolveSearchCriteria(filters: SearchQuery, profile: Profile): SearchCriteria {
+  const text = normalizeSearchTerm(String(filters.query ?? ''));
+  return {
+    words: extractQueryWords(text),
+    cuisine: normalizeSearchTerm(String(filters.cuisine ?? '')).toLowerCase(),
+    targetCity: String(filters.city || profile.city).trim().toLowerCase(),
+    minSpice: filters.min_spice ?? (SPICY_PATTERN.test(text) ? 3 : undefined),
+  };
+}
+
+function matchingDishesFor(
+  restaurant: Restaurant,
+  catalog: Catalog,
+  profile: Profile,
+  filters: SearchQuery,
+  criteria: SearchCriteria,
+  travelMinutes: number,
+): MatchingDish[] {
+  return (catalog.dishesByRestaurant.get(restaurant.id) ?? [])
+    .filter(dish =>
+      matchesDish(dish, restaurant, profile, filters, criteria.words, travelMinutes, criteria.minSpice),
+    )
+    .slice(0, MAX_MATCHING_DISHES)
+    .map(dish => ({ ...dish, eta_minutes: dish.prep_minutes + travelMinutes }));
+}
+
+function toSearchResult(restaurant: Restaurant, matchingDishes: MatchingDish[]): SearchResult {
+  return { ...toPublicRestaurant(restaurant), matching_dishes: matchingDishes };
+}
+
+function byRatingDescending(a: SearchResult, b: SearchResult): number {
+  return b.rating - a.rating;
+}
+
 export function searchCatalog(catalog: Catalog, profile: Profile, query?: SearchQuery): SearchResult[] {
   const filters = query ?? {};
-  const text = normalizeSearchTerm(String(filters.query ?? ''));
-  const cuisine = normalizeSearchTerm(String(filters.cuisine ?? '')).toLowerCase();
-  const words = extractQueryWords(text);
-  const minSpice = filters.min_spice ?? (SPICY_PATTERN.test(text) ? 3 : undefined);
-  const targetCity = String(filters.city || profile.city).trim().toLowerCase();
+  const criteria = resolveSearchCriteria(filters, profile);
 
   const results: SearchResult[] = [];
   for (const restaurant of catalog.restaurants) {
-    if (!matchesRestaurant(restaurant, targetCity, cuisine, filters)) continue;
+    if (!matchesRestaurant(restaurant, criteria.targetCity, criteria.cuisine, filters)) continue;
     const travelMinutes = estimateTravelMinutes(profile, restaurant);
-    const restaurantDishes = catalog.dishesByRestaurant.get(restaurant.id) ?? [];
-    const matches = restaurantDishes
-      .filter(dish => matchesDish(dish, restaurant, profile, filters, words, travelMinutes, minSpice))
-      .slice(0, MAX_MATCHING_DISHES)
-      .map(dish => ({ ...dish, eta_minutes: dish.prep_minutes + travelMinutes }));
-    if (matches.length) {
-      results.push({ ...toPublicRestaurant(restaurant), matching_dishes: matches });
-    }
+    const matches = matchingDishesFor(restaurant, catalog, profile, filters, criteria, travelMinutes);
+    if (matches.length) results.push(toSearchResult(restaurant, matches));
   }
 
-  return results
-    .sort((a, b) => b.rating - a.rating)
-    .slice(0, filters.limit ?? DEFAULT_SEARCH_LIMIT);
+  return results.sort(byRatingDescending).slice(0, filters.limit ?? DEFAULT_SEARCH_LIMIT);
 }

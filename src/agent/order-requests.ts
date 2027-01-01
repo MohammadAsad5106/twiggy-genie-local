@@ -45,31 +45,31 @@ async function resolveTargetOrderId(
   return explicitId ?? (await service.recentOrders(uid))[0]?.order_id;
 }
 
-// Handle explicit history requests outside the model. Neither the receipt nor
-// its identifiers become part of the model's next turn.
-export async function tryHandleOrderCommand(
+async function handleRepeatCommand(service: OrderingService, uid: string, text: string): Promise<OrderCommandResult | undefined> {
+  if (!REPEAT_PATTERN.test(text)) return undefined;
+  return { preview: await service.repeatLast(uid) };
+}
+
+async function handleUsualCommand(service: OrderingService, uid: string, text: string): Promise<OrderCommandResult | undefined> {
+  const usualMatch = USUAL_ORDER_PATTERN.exec(text);
+  if (!usualMatch) return undefined;
+  const restaurantQuery = usualMatch[1]?.trim() || undefined;
+  const { preview, restaurant_name } = await service.orderUsual(uid, restaurantQuery);
+  return { preview, usualRestaurant: restaurant_name };
+}
+
+async function handleHistoryCommand(service: OrderingService, uid: string, text: string): Promise<OrderCommandResult | undefined> {
+  const isList = LIST_PATTERN.test(text);
+  if (!isList && !LAST_PATTERN.test(text)) return undefined;
+  const orders = await service.recentOrders(uid, isList ? RECENT_HISTORY_LIMIT : 1);
+  return { reply: formatOrderReceipts(orders) };
+}
+
+async function handleStatusOrCancelCommand(
   service: OrderingService,
   uid: string,
-  message: string,
+  text: string,
 ): Promise<OrderCommandResult | undefined> {
-  const text = normalizeCommandText(message);
-  if (REPEAT_PATTERN.test(text)) {
-    return { preview: await service.repeatLast(uid) };
-  }
-
-  const usualMatch = USUAL_ORDER_PATTERN.exec(text);
-  if (usualMatch) {
-    const restaurantQuery = usualMatch[1]?.trim() || undefined;
-    const { preview, restaurant_name } = await service.orderUsual(uid, restaurantQuery);
-    return { preview, usualRestaurant: restaurant_name };
-  }
-
-  const isList = LIST_PATTERN.test(text);
-  if (isList || LAST_PATTERN.test(text)) {
-    const orders = await service.recentOrders(uid, isList ? RECENT_HISTORY_LIMIT : 1);
-    return { reply: formatOrderReceipts(orders) };
-  }
-
   const statusMatch = STATUS_PATTERN.exec(text);
   const cancelMatch = CANCEL_PATTERN.exec(text);
   if (!statusMatch && !cancelMatch) return undefined;
@@ -83,4 +83,20 @@ export async function tryHandleOrderCommand(
   }
   const tracked = await service.track(uid, orderId);
   return { reply: `Order status: ${tracked.status.replaceAll('_', ' ').toLowerCase()}.` };
+}
+
+// Handle explicit history requests outside the model. Neither the receipt nor
+// its identifiers become part of the model's next turn.
+export async function tryHandleOrderCommand(
+  service: OrderingService,
+  uid: string,
+  message: string,
+): Promise<OrderCommandResult | undefined> {
+  const text = normalizeCommandText(message);
+  return (
+    (await handleRepeatCommand(service, uid, text)) ??
+    (await handleUsualCommand(service, uid, text)) ??
+    (await handleHistoryCommand(service, uid, text)) ??
+    (await handleStatusOrCancelCommand(service, uid, text))
+  );
 }

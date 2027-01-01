@@ -1,46 +1,12 @@
-import { blockReason, type Catalog, type Profile } from './catalog.js';
-import type { CartItem, TrackedOrder } from './commerce.js';
-
-export type UsualItem = {
-  dish_id: string;
-  name: string;
-  qty: number;
-  price: number;
-  eligible_now: boolean;
-  blocked_reason: string | null;
-};
-
-export type UsualOrder = {
-  restaurant_id: string;
-  restaurant_name: string;
-  cuisine: string;
-  order_count: number;
-  items: UsualItem[];
-  total: number;
-  available_now: boolean;
-  unavailable_reason: string | null;
-  suggestion_prompt: string;
-};
-
-export type FavoriteDish = {
-  dish_id: string;
-  name: string;
-  restaurant_id: string;
-  restaurant_name: string;
-  times_ordered: number;
-  typical_qty: number;
-  price: number;
-  eligible_now: boolean;
-};
-
-export type OrderPreferences = {
-  total_orders: number;
-  favorite_cuisines: string[];
-  typical_spend: number | null;
-  preferred_spice_level: number | null;
-  usual_orders: UsualOrder[];
-  favorite_dishes: FavoriteDish[];
-};
+import { blockReason, sameCity, type Catalog, type Profile } from './catalog.js';
+import type {
+  CartItem,
+  FavoriteDish,
+  OrderPreferences,
+  TrackedOrder,
+  UsualItem,
+  UsualOrder,
+} from './order-model.js';
 
 const MAX_USUAL_ORDERS = 5;
 const MAX_FAVORITE_DISHES = 5;
@@ -105,7 +71,7 @@ function evaluateUsualOrder(
   )[0];
   if (!bestCombo) return null;
 
-  const inCity = restaurant.city.toLowerCase() === profile.city.trim().toLowerCase();
+  const inCity = sameCity(restaurant.city, profile.city);
   const items: UsualItem[] = bestCombo.items.map(item => {
     const dish = catalog.dishesById.get(item.dish_id);
     if (!dish) {
@@ -242,7 +208,7 @@ export function deriveOrderPreferences(
       const restaurant = catalog.restaurantsById.get(stats.restaurantId);
       if (!dish || !restaurant) return null;
       if (filter && !restaurantMatchesQuery(restaurant.name, filter)) return null;
-      const inCity = restaurant.city.toLowerCase() === profile.city.trim().toLowerCase();
+      const inCity = sameCity(restaurant.city, profile.city);
       return {
         dish_id: dish.id,
         name: dish.name,

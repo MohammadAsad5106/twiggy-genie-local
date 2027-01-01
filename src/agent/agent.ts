@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { SearchQuery, SearchResult } from '../catalog.js';
 import type { OrderingService } from '../commerce.js';
-import { formatZodError, HttpError, isPlainObject } from '../http/errors.js';
+import { classifyError, formatZodError, HttpError, isPlainObject } from '../errors.js';
 import { buildBudgetFallbackArgs, normalizeSearchTerm } from '../search-policy.js';
 import { definitions, runTool, type ToolName } from '../tools.js';
 import { llmConfig, type LlmConfig } from './llm-config.js';
@@ -14,7 +14,7 @@ import {
 } from './session.js';
 import {
   streamCompletion,
-  validateCompletion,
+  finalizeCompletion,
   type ConfirmationEvent,
   type Emit,
   type StreamEventMap,
@@ -38,6 +38,8 @@ export type ChatOptions = {
   signal?: AbortSignal;
   sessions?: SessionStore;
   config?: LlmConfig;
+  /** Called after each provider completion is validated and its usage emitted. */
+  onCompletion?: () => void;
 };
 
 export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017';
@@ -53,7 +55,7 @@ const ALLOWED_AGENT_TOOLS = new Set<ToolName>([
   'get_usual_orders',
   'search_restaurants',
   'get_menu',
-  'add_to_cart',
+  'set_cart_item',
   'view_cart',
   'preview_order',
 ]);
@@ -104,8 +106,8 @@ const SYSTEM_PROMPT = [
   'When the customer asks for their usual, what they normally order, or personalized picks, or mentions a restaurant they may have ordered from before, call get_usual_orders (passing restaurant_name if they named one). If an eligible usual exists, offer it clearly (e.g. "Would you like your usual from <restaurant>?") and ask before adding; never add a usual without confirmation or if available_now is false.',
   'Use the returned local_time and period if you mention the time of day. Late night is not evening; do not infer the time from weather or dish names.',
   'Use only returned facts; if weather is unavailable, say so rather than guessing.',
-  'When the customer asks to order or get food with enough constraints to pick an eligible match (such as cuisine, flavor, dish name, diet, budget, ETA, or quantity), pick the single best eligible matching dish from tool results, call add_to_cart with the requested quantity (default 1, or 2 for "for two"), and immediately call preview_order so the application shows the review and asks for separate confirmation. Do not merely list options and ask which one when an eligible match is available.',
-  'Never call add_to_cart for a vague request lacking a dish or constraint, for a dish blocked by a saved allergen or diet, or when no eligible match is found.',
+  'When the customer asks to order or get food with enough constraints to pick an eligible match (such as cuisine, flavor, dish name, diet, budget, ETA, or quantity), pick the single best eligible matching dish from tool results, call set_cart_item with the requested quantity (default 1, or 2 for "for two"), and immediately call preview_order so the application shows the review and asks for separate confirmation. Do not merely list options and ask which one when an eligible match is available.',
+  'Never call set_cart_item for a vague request lacking a dish or constraint, for a dish blocked by a saved allergen or diet, or when no eligible match is found.',
   'Never claim an order is placed from a preview. If the request is ambiguous, ask.',
   'For an expensive order, the service requires a second confirmation. Do not suggest that the order is already placed before the service reports it.',
   'The service handles approval and placement; never claim an order was placed without its result. If a tool fails explain the error. Be concise.',
@@ -115,7 +117,7 @@ const REPLY_STYLE =
   "\nWrite for a food-ordering conversation. Match the customer's language, including Hinglish. When you have called preview_order, briefly summarize the staged item, restaurant, price, and ETA and tell the customer to review and confirm the preview—do not list alternative options unless asked. When browsing, suggesting options, or offering alternatives because nothing matched, give a brief introduction, then up to three clearly separated options as short bullet points with exact dish and restaurant names, price and relevant ETA from the tool result, bolding only the dish name, and end with one focused question. Use plain words and natural punctuation, not decorative symbols, stars or dot separators. Mention allergen labels or a restaurant-check disclaimer only if the customer asks about allergies or has a relevant saved allergy; do not list labels simply because they appear in tool results. If relevant, state the safety information once, briefly. Do not invent or omit important safety or approval details. For other requests, answer naturally without forcing a list.";
 
 const PARTICIPANT_CONTEXT =
-  '\nThis customer is a participant in a shared cart. Use the normal search, menu, view_cart and add_to_cart tools to work with the shared cart. Only the host may preview or place the order. Tell the participant to ask the host to check out.';
+  '\nThis customer is a participant in a shared cart. Use the normal search, menu, view_cart and set_cart_item tools to work with the shared cart. Only the host may preview or place the order. Tell the participant to ask the host to check out.';
 
 const TOOL_DEFINITIONS: OpenAiToolDefinition[] = [
   ...Object.entries(definitions)
@@ -170,10 +172,11 @@ function stripReasoningFields(messages: readonly ChatMessage[]): ChatMessage[] {
   });
 }
 
-function normalizeSearchArgs(args: Record<string, unknown>): void {
+function normalizeSearchArgs(args: Partial<SearchQuery>): void {
   for (const field of ['query', 'cuisine'] as const) {
-    if (typeof args[field] === 'string') {
-      args[field] = normalizeSearchTerm(args[field]);
+    const value = args[field];
+    if (typeof value === 'string') {
+      args[field] = normalizeSearchTerm(value);
     }
   }
   if (args.query === 'Desserts' && !args.cuisine) {
@@ -194,6 +197,17 @@ function parseToolArgs(raw: string): { args: Record<string, unknown>; parseError
   }
 }
 
+/**
+ * One shared error normalisation for the agent layer: HttpError (and Zod)
+ * messages stay client-visible, anything unexpected is logged under its
+ * context and only a generic message reaches the client or the model.
+ */
+export function describeClientError(error: unknown, context: string): string {
+  const { message, detail } = classifyError(error);
+  if (detail !== null) console.error(`[${context}] Unexpected error: ${detail}`);
+  return message;
+}
+
 function redactPreviewId(toolName: string, result: unknown): unknown {
   if (toolName !== 'preview_order' || !isPlainObject(result) || !('preview_id' in result)) {
     return result;
@@ -203,6 +217,15 @@ function redactPreviewId(toolName: string, result: unknown): unknown {
 }
 
 type ToolDispatchOutcome = { result: unknown; usedCheaperFallback: boolean };
+
+// Highest-price-first ordering keeps the cheaper budget fallback honest about
+// which alternative is closest to the requested range.
+function sortByHighestMatchingPrice(rows: SearchResult[]): void {
+  for (const row of rows) {
+    row.matching_dishes.sort((a, b) => b.price - a.price);
+  }
+  rows.sort((a, b) => b.matching_dishes[0].price - a.matching_dishes[0].price);
+}
 
 async function applySearchFallback(
   ctx: TurnContext,
@@ -219,61 +242,77 @@ async function applySearchFallback(
   ctx.emit('tool_result', { name: 'search_restaurants', result: initial });
   ctx.emit('tool', { name: 'search_restaurants', args: fallback, automatic: true });
   const rows = await ctx.service.search(ctx.uid, fallback);
-  for (const row of rows) {
-    row.matching_dishes.sort((a, b) => b.price - a.price);
-  }
-  rows.sort((a, b) => b.matching_dishes[0].price - a.matching_dishes[0].price);
+  sortByHighestMatchingPrice(rows);
   return { result: rows, usedCheaperFallback: rows.length > 0 };
 }
 
-async function dispatchAgentTool(ctx: TurnContext, name: string, args: Record<string, unknown>): Promise<ToolDispatchOutcome> {
-  if (name === 'get_current_order') {
-    const parsed = z.object({}).strict().safeParse(args);
-    if (!parsed.success) {
-      throw new HttpError(400, `Invalid arguments: ${formatZodError(parsed.error)}`);
-    }
-    const orderId = ctx.sessions.peekSession(ctx.uid)?.lastOrderId;
-    if (!orderId) {
-      throw new Error(
-        'There is no order placed in this conversation. Ask the customer which order they mean or suggest \u201ctrack my order\u201d.',
-      );
-    }
-    return { result: await ctx.service.track(ctx.uid, orderId), usedCheaperFallback: false };
+function requireEmptyToolArgs(args: Record<string, unknown>): void {
+  const parsed = z.object({}).strict().safeParse(args);
+  if (!parsed.success) {
+    throw new HttpError(400, `Invalid arguments: ${formatZodError(parsed.error)}`);
   }
-  if (name === 'cancel_current_order') {
-    const parsed = z.object({}).strict().safeParse(args);
-    if (!parsed.success) {
-      throw new HttpError(400, `Invalid arguments: ${formatZodError(parsed.error)}`);
+}
+
+async function dispatchCurrentOrderTool(ctx: TurnContext, args: Record<string, unknown>): Promise<ToolDispatchOutcome> {
+  requireEmptyToolArgs(args);
+  const orderId = ctx.sessions.peekSession(ctx.uid)?.lastOrderId;
+  if (!orderId) {
+    throw new HttpError(
+      400,
+      'There is no order placed in this conversation. Ask the customer which order they mean or suggest \u201ctrack my order\u201d.',
+    );
+  }
+  return { result: await ctx.service.track(ctx.uid, orderId), usedCheaperFallback: false };
+}
+
+async function dispatchCancelCurrentOrderTool(
+  ctx: TurnContext,
+  args: Record<string, unknown>,
+): Promise<ToolDispatchOutcome> {
+  requireEmptyToolArgs(args);
+  let orderId = ctx.sessions.peekSession(ctx.uid)?.lastOrderId;
+  if (!orderId) {
+    const [latest] = await ctx.service.recentOrders(ctx.uid, 1);
+    if (latest && (latest.status === 'PLACED' || latest.status === 'ACCEPTED')) {
+      orderId = latest.order_id;
     }
-    let orderId = ctx.sessions.peekSession(ctx.uid)?.lastOrderId;
-    if (!orderId) {
-      const [latest] = await ctx.service.recentOrders(ctx.uid, 1);
-      if (latest && (latest.status === 'PLACED' || latest.status === 'ACCEPTED')) {
-        orderId = latest.order_id;
-      }
-    }
-    if (!orderId) {
-      throw new Error('There is no active order eligible for cancellation.');
-    }
-    const cancelled = await ctx.service.cancel(ctx.uid, orderId);
-    return { result: cancelled, usedCheaperFallback: false };
   }
-  if (name === 'track_order' || name === 'cancel_order') {
-    throw new Error('Order history is only available on explicit request.');
+  if (!orderId) {
+    throw new HttpError(400, 'There is no active order eligible for cancellation.');
   }
-  if (name === 'place_order') {
-    throw new Error('Only the customer can approve an order after reviewing it.');
-  }
-  if (!ALLOWED_AGENT_TOOLS.has(name as ToolName)) {
-    throw new HttpError(404, `Unknown tool: ${name}`);
-  }
-  const toolName = name as ToolName;
+  const cancelled = await ctx.service.cancel(ctx.uid, orderId);
+  return { result: cancelled, usedCheaperFallback: false };
+}
+
+async function dispatchAllowedTool(
+  ctx: TurnContext,
+  toolName: ToolName,
+  args: Record<string, unknown>,
+): Promise<ToolDispatchOutcome> {
   if (toolName === 'search_restaurants') {
     const output = await runTool(ctx.service, ctx.uid, 'search_restaurants', args);
     return applySearchFallback(ctx, args, output);
   }
-  const output = await runTool(ctx.service, ctx.uid, toolName, args);
-  return { result: output, usedCheaperFallback: false };
+  return { result: await runTool(ctx.service, ctx.uid, toolName, args), usedCheaperFallback: false };
+}
+
+async function dispatchAgentTool(ctx: TurnContext, name: string, args: Record<string, unknown>): Promise<ToolDispatchOutcome> {
+  if (name === 'get_current_order') {
+    return dispatchCurrentOrderTool(ctx, args);
+  }
+  if (name === 'cancel_current_order') {
+    return dispatchCancelCurrentOrderTool(ctx, args);
+  }
+  if (name === 'track_order' || name === 'cancel_order') {
+    throw new HttpError(400, 'Order history is only available on explicit request.');
+  }
+  if (name === 'place_order') {
+    throw new HttpError(400, 'Only the customer can approve an order after reviewing it.');
+  }
+  if (!ALLOWED_AGENT_TOOLS.has(name as ToolName)) {
+    throw new HttpError(404, `Unknown tool: ${name}`);
+  }
+  return dispatchAllowedTool(ctx, name as ToolName, args);
 }
 
 function buildSearchNote(name: string, args: Record<string, unknown>, usedCheaperFallback: boolean): string | undefined {
@@ -288,19 +327,21 @@ async function runSingleToolCall(ctx: TurnContext, call: AssistantToolCall): Pro
   const { args, parseError } = parseToolArgs(call.function.arguments);
   const name = call.function.name;
   if (!parseError && name === 'search_restaurants') {
-    normalizeSearchArgs(args);
+    normalizeSearchArgs(args as Partial<SearchQuery>);
   }
   ctx.emit('tool', { name, args });
 
-  let result: unknown = parseError ? { error: parseError } : undefined;
+  let result: unknown;
   let usedCheaperFallback = false;
-  if (result === undefined) {
+  if (parseError) {
+    result = { error: parseError };
+  } else {
     try {
       const dispatched = await dispatchAgentTool(ctx, name, args);
       result = dispatched.result;
       usedCheaperFallback = dispatched.usedCheaperFallback;
     } catch (error) {
-      result = { error: error instanceof Error ? error.message : String(error) };
+      result = { error: describeClientError(error, `tool ${name}`) };
     }
   }
 
@@ -376,7 +417,8 @@ export async function chat(
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
       const body = await buildCompletionBody(service, uid, model, custom, messages);
       const completion = await streamCompletion(endpoint, key, body, emit, opts.signal);
-      validateCompletion(completion, model, emit);
+      finalizeCompletion(completion, model, emit);
+      opts.onCompletion?.();
       messages.push(buildAssistantMessage(completion));
 
       if (!completion.toolCalls.length) {

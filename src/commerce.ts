@@ -1,96 +1,57 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { AccountStore, generateId, type AuthResult } from './auth.js';
 import {
   blockReason,
-  estimateTravelMinutes,
   HIGH_VALUE_THRESHOLD_INR,
-  loadDefaultCatalog,
+  isOverBudget,
   MAX_ITEM_QUANTITY,
-  normalizeProfile,
-  ORDER_STATUSES,
-  parseJson,
+  sameCity,
   searchCatalog,
   toPublicRestaurant,
   type Approval,
   type Catalog,
   type Dish,
   type MenuResult,
-  type OrderStatus,
   type Profile,
   type Restaurant,
   type SearchQuery,
   type SearchResult,
 } from './catalog.js';
-import { createDatabase, type Database, type Queryable } from './db.js';
-import { HttpError, isPlainObject } from './http/errors.js';
-import { deriveOrderPreferences, type OrderPreferences } from './preferences.js';
+import type { Database, Queryable } from './db.js';
+import { HttpError } from './errors.js';
+import { lazyInit } from './init.js';
+import { estimateOrderEta, OrderHistory, type Clock } from './order-history.js';
+import type {
+  Cart,
+  NextApproval,
+  OrderChangeListener,
+  OrderPreferences,
+  OrderingService,
+  OrderSnapshot,
+  PlaceResult,
+  Preview,
+  TrackedOrder,
+  UsualOrderPreview,
+} from './order-model.js';
+import { deriveOrderPreferences } from './preferences.js';
 
-export type CartItem = {
-  dish_id: string;
-  name: string;
-  restaurant_id: string;
-  qty: number;
-  price: number;
-};
+export type { AuthResult } from './auth.js';
+export type { Clock } from './order-history.js';
+export { isPlaceResult, isPreview } from './order-guards.js';
 
-export type Cart = {
-  items: CartItem[];
-  total: number;
-  restaurant_id: string | null;
-};
-
-export type Preview = Cart & {
-  preview_id: string;
-  eta_minutes: number;
-  expires: number;
-  budget: number | null;
-  over_budget: boolean;
-  second_confirmation_required: boolean;
-  allergen_notice: string;
-};
-
-export type PlacedOrderResult = Cart & {
-  outcome: 'placed';
-  order_id: string;
-  status: 'PLACED';
-  restaurant_name: string;
-  eta_minutes: number;
-};
-
-export type PlaceResult =
-  | { outcome: 'budget_approved'; budget_approved: true; message: string }
-  | { outcome: 'second_confirmation_required'; second_confirmation_required: true; message: string }
-  | PlacedOrderResult;
-
-export type TrackedOrder = {
-  order_id: string;
-  status: OrderStatus;
-  cart: Cart;
-};
-
-export type OrderSnapshot = TrackedOrder & {
-  created: number;
-  restaurant_name: string | null;
-  eta_minutes: number | null;
-};
-
-export type UsualOrderPreview = {
-  preview: Preview;
-  restaurant_name: string;
-};
-
-export type OrderChangeEvent = {
-  type: 'placed' | 'cancelled';
-  uid: string;
-  orderId: string;
-};
-
-export type OrderChangeListener = (event: OrderChangeEvent) => void;
-
-export type AuthResult = {
-  id: string;
-  token: string;
-  profile: Profile;
-};
+export type {
+  Cart,
+  CartItem,
+  NextApproval,
+  OrderChangeEvent,
+  OrderChangeListener,
+  OrderingService,
+  OrderPreferences,
+  OrderSnapshot,
+  PlaceResult,
+  Preview,
+  TrackedOrder,
+  UsualOrderPreview,
+} from './order-model.js';
 
 export type DishCheckResult = {
   dish: Dish;
@@ -98,44 +59,6 @@ export type DishCheckResult = {
   blockReason: string | null;
 };
 
-export interface OrderingService {
-  readonly groupMode?: 'participant';
-  getCatalog(): Catalog;
-  profile(uid: string): Promise<Profile>;
-  search(uid: string, query?: SearchQuery): Promise<SearchResult[]>;
-  menu(uid: string, restaurantId: string): Promise<MenuResult>;
-  cart(uid: string): Promise<Cart>;
-  setCartItem(uid: string, dishId: string, quantity: number): Promise<Cart>;
-  preview(uid: string): Promise<Preview>;
-  place(uid: string, previewId: string, approval: Approval): Promise<PlaceResult>;
-  reject(uid: string, previewId: string): Promise<{ rejected: true }>;
-  invalidatePreviews(uid: string): Promise<void>;
-  recentOrders(uid: string, limit?: number): Promise<TrackedOrder[]>;
-  orderPreferences(uid: string, restaurantQuery?: string): Promise<OrderPreferences>;
-  orderUsual(uid: string, restaurantQuery?: string): Promise<UsualOrderPreview>;
-  repeatLast(uid: string): Promise<Preview>;
-  track(uid: string, orderId: string): Promise<TrackedOrder>;
-  cancel(uid: string, orderId: string): Promise<TrackedOrder>;
-}
-
-export function isPreview(value: unknown): value is Preview {
-  return (
-    isPlainObject(value) &&
-    typeof value.preview_id === 'string' &&
-    Array.isArray(value.items) &&
-    typeof value.total === 'number'
-  );
-}
-
-export function isPlaceResult(value: unknown): value is PlaceResult {
-  return (
-    isPlainObject(value) &&
-    (value.outcome === 'budget_approved' || value.outcome === 'second_confirmation_required' || value.outcome === 'placed')
-  );
-}
-
-type UserRow = { id: string; password: string; profile: string };
-type ProfileRow = { profile: string };
 type CartRow = { dish_id: string; qty: number | string };
 type PreviewRow = {
   id: string;
@@ -145,101 +68,69 @@ type PreviewRow = {
   stage: number | string;
   used: number | string;
 };
-type OrderRow = { id: string; cart: string; created: number | string; cancelled: number | string };
+
+type ApprovalGateResult = Extract<
+  PlaceResult,
+  { outcome: 'budget_approved' | 'second_confirmation_required' }
+>;
 
 const MS_PER_SECOND = 1_000;
 const PREVIEW_TTL_SECONDS = 300;
 const PREVIEW_TTL_MS = PREVIEW_TTL_SECONDS * MS_PER_SECOND;
 export const DEFAULT_ORDER_STAGE_STEP_MS = 20_000;
 const PREFERENCE_HISTORY_LIMIT = 50;
-const MAX_PASSWORD_LENGTH = 256;
 const ALLERGEN_NOTICE = 'Dataset labels do not guarantee allergen safety.';
 
 const STAGE_INITIAL = 0;
 const STAGE_BUDGET_APPROVED = 1;
 const STAGE_FIRST_CONFIRMED = 2;
-const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
-function digest(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function generateId(): string {
-  return randomBytes(24).toString('hex');
-}
-
-function isUniqueConstraintError(error: unknown): boolean {
-  if (typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === '23505') {
-    return true;
-  }
-  return error instanceof Error && /duplicate key value violates unique constraint/i.test(error.message);
+/**
+ * The approval ladder, computed only here so the transports and chat agent read
+ * one service-owned value instead of re-deriving the budget and high-value gates.
+ */
+function nextApprovalFor(
+  stage: number,
+  total: number,
+  budget: number | null | undefined,
+): NextApproval {
+  if (stage === STAGE_INITIAL && isOverBudget(total, budget)) return 'approve_budget';
+  if (stage === STAGE_FIRST_CONFIRMED) return 'confirm_again';
+  return total > HIGH_VALUE_THRESHOLD_INR ? 'confirm_order' : 'place';
 }
 
 export class CommerceService implements OrderingService {
   private readonly db: Database;
-  private readonly ownsDb: boolean;
   private readonly catalog: Catalog;
-  private readonly orderStageStepMs: number;
-  private readonly orderListeners = new Set<OrderChangeListener>();
-  private schemaReady: Promise<void> | null = null;
+  private readonly accounts: AccountStore;
+  private readonly history: OrderHistory;
+  private readonly now: Clock;
+  readonly init: () => Promise<void>;
 
   constructor(
-    dbOrUrl: string | Database = process.env.DATABASE_URL || '',
-    catalog?: Catalog,
+    db: Database,
+    catalog: Catalog,
     orderStageStepMs = DEFAULT_ORDER_STAGE_STEP_MS,
+    options: { now?: Clock } = {},
   ) {
-    if (typeof dbOrUrl === 'string') {
-      this.db = createDatabase(dbOrUrl);
-      this.ownsDb = true;
-    } else {
-      this.db = dbOrUrl;
-      this.ownsDb = false;
-    }
-    this.catalog = catalog ?? loadDefaultCatalog();
-    this.orderStageStepMs = orderStageStepMs;
+    this.now = options.now ?? Date.now;
+    this.db = db;
+    this.catalog = catalog;
+    this.accounts = new AccountStore(db);
+    this.history = new OrderHistory(catalog, orderStageStepMs, { now: this.now });
+    this.init = lazyInit(() => this.initSchema());
   }
 
   getOrderStageStepMs(): number {
-    return this.orderStageStepMs;
+    return this.history.getOrderStageStepMs();
   }
 
   onOrderChange(listener: OrderChangeListener): () => void {
-    this.orderListeners.add(listener);
-    return () => {
-      this.orderListeners.delete(listener);
-    };
-  }
-
-  private emitOrderChange(event: OrderChangeEvent): void {
-    for (const listener of this.orderListeners) {
-      try {
-        listener(event);
-      } catch {
-        // Never let a stream subscriber error break commerce operations.
-      }
-    }
-  }
-
-  init(): Promise<void> {
-    if (!this.schemaReady) {
-      this.schemaReady = this.initSchema().catch(error => {
-        this.schemaReady = null;
-        throw error;
-      });
-    }
-    return this.schemaReady;
+    return this.history.onOrderChange(listener);
   }
 
   private async initSchema(): Promise<void> {
-    await this.db.query(`
-      CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        email TEXT UNIQUE NOT NULL,
-        password TEXT NOT NULL,
-        profile TEXT NOT NULL,
-        token TEXT
-      )
-    `);
+    await this.accounts.init();
     await this.db.query(`
       CREATE TABLE IF NOT EXISTS cart (
         user_id TEXT NOT NULL,
@@ -271,10 +162,6 @@ export class CommerceService implements OrderingService {
     `);
   }
 
-  async close(): Promise<void> {
-    if (this.ownsDb) await this.db.close();
-  }
-
   getCatalog(): Catalog {
     return this.catalog;
   }
@@ -292,107 +179,28 @@ export class CommerceService implements OrderingService {
   }
 
   private computeEta(cart: Cart, profile: Profile, restaurant: Restaurant): number {
-    const maxPrep = Math.max(...cart.items.map(item => this.requireDish(item.dish_id).prep_minutes));
-    return maxPrep + estimateTravelMinutes(profile, restaurant);
+    return estimateOrderEta(this.catalog, cart, profile, restaurant);
   }
 
-  private toTrackedOrder(row: OrderRow): TrackedOrder {
-    const created = Number(row.created);
-    const cancelled = Number(row.cancelled);
-    const stageIndex = Math.min(
-      ORDER_STATUSES.length - 1,
-      Math.max(0, Math.floor((Date.now() - created) / this.orderStageStepMs)),
-    );
-    const status: OrderStatus = cancelled ? 'CANCELLED' : ORDER_STATUSES[stageIndex];
-    return { order_id: row.id, status, cart: parseJson<Cart>(row.cart, 'order cart') };
+  register(email: string, password: string, rawProfile: unknown): Promise<AuthResult> {
+    return this.accounts.register(email, password, rawProfile);
   }
 
-  private toOrderSnapshot(row: OrderRow, profile?: Profile): OrderSnapshot {
-    const tracked = this.toTrackedOrder(row);
-    const restaurant = tracked.cart.restaurant_id
-      ? this.catalog.restaurantsById.get(tracked.cart.restaurant_id)
-      : undefined;
-    let eta_minutes: number | null = null;
-    if (restaurant && profile && tracked.cart.items.length) {
-      try {
-        eta_minutes = this.computeEta(tracked.cart, profile, restaurant);
-      } catch {
-        eta_minutes = null;
-      }
-    }
-    return {
-      ...tracked,
-      created: Number(row.created),
-      restaurant_name: restaurant?.name ?? null,
-      eta_minutes,
-    };
+  createEvalToken(rawProfile: unknown): Promise<AuthResult> {
+    return this.accounts.createEvalToken(rawProfile);
   }
 
-  async register(email: string, password: string, rawProfile: unknown): Promise<AuthResult> {
-    await this.init();
-    if (!EMAIL_PATTERN.test(email) || password.length < 8 || password.length > MAX_PASSWORD_LENGTH) {
-      throw new HttpError(400, 'Use a valid email and a password between 8 and 256 characters');
-    }
-    const profile = normalizeProfile(rawProfile);
-    const id = generateId();
-    const salt = generateId();
-    const hash = scryptSync(password, salt, 64).toString('hex');
-    const token = generateId();
-    try {
-      await this.db.query(
-        'INSERT INTO users (id, email, password, profile, token) VALUES ($1, $2, $3, $4, $5)',
-        [id, email.toLowerCase(), `${salt}:${hash}`, JSON.stringify(profile), digest(token)],
-      );
-    } catch (error) {
-      if (isUniqueConstraintError(error)) throw new HttpError(409, 'An account with this email already exists');
-      throw error;
-    }
-    return { id, token, profile };
+  login(email: string, password: string): Promise<AuthResult> {
+    return this.accounts.login(email, password);
   }
 
-  async createEvalToken(rawProfile: unknown): Promise<AuthResult> {
-    const profileInput =
-      isPlainObject(rawProfile) && rawProfile.allergens === undefined
-        ? { ...rawProfile, allergens: [] }
-        : rawProfile;
-    const email = `eval-${generateId()}@twiggy.test`;
-    const password = generateId();
-    return this.register(email, password, profileInput);
-  }
-
-  async login(email: string, password: string): Promise<AuthResult> {
-    await this.init();
-    if (password.length > MAX_PASSWORD_LENGTH) throw new HttpError(401, 'Invalid credentials');
-    const { rows } = await this.db.query<UserRow>(
-      'SELECT id, password, profile FROM users WHERE email = $1',
-      [email.toLowerCase()],
-    );
-    const row = rows[0];
-    if (!row) throw new HttpError(401, 'Invalid credentials');
-    const [salt, hash] = row.password.split(':');
-    if (!salt || !hash || !timingSafeEqual(Buffer.from(hash, 'hex'), scryptSync(password, salt, 64))) {
-      throw new HttpError(401, 'Invalid credentials');
-    }
-    const token = generateId();
-    await this.db.query('UPDATE users SET token = $1 WHERE id = $2', [digest(token), row.id]);
-    return { id: row.id, token, profile: parseJson<Profile>(row.profile, 'user profile') };
-  }
-
-  async authenticateToken(token: string): Promise<{ id: string; profile: Profile }> {
-    await this.init();
-    const { rows } = await this.db.query<{ id: string; profile: string }>(
-      'SELECT id, profile FROM users WHERE token = $1',
-      [digest(token)],
-    );
-    const row = rows[0];
-    if (!row) throw new HttpError(401, 'Unauthorized');
-    return { id: row.id, profile: parseJson<Profile>(row.profile, 'user profile') };
+  authenticateToken(token: string): Promise<{ id: string; profile: Profile }> {
+    return this.accounts.authenticateToken(token);
   }
 
   async setProfile(uid: string, rawProfile: unknown): Promise<Profile> {
     await this.init();
-    const profile = normalizeProfile(rawProfile);
-    await this.db.query('UPDATE users SET profile = $1 WHERE id = $2', [JSON.stringify(profile), uid]);
+    const profile = await this.accounts.setProfile(uid, rawProfile);
     await this.invalidatePreviewsWith(this.db, uid);
     return profile;
   }
@@ -416,11 +224,8 @@ export class CommerceService implements OrderingService {
     return { rejected: true };
   }
 
-  private async profileWith(q: Queryable, uid: string): Promise<Profile> {
-    const { rows } = await q.query<ProfileRow>('SELECT profile FROM users WHERE id = $1', [uid]);
-    const row = rows[0];
-    if (!row) throw new HttpError(401, 'Unauthorized');
-    return parseJson<Profile>(row.profile, 'user profile');
+  private profileWith(q: Queryable, uid: string): Promise<Profile> {
+    return this.accounts.profileWith(q, uid);
   }
 
   async profile(uid: string): Promise<Profile> {
@@ -447,13 +252,9 @@ export class CommerceService implements OrderingService {
     const restaurant = this.requireRestaurant(restaurantId);
     const profile = await this.profileWith(this.db, uid);
     const restaurantDishes = this.catalog.dishesByRestaurant.get(restaurantId) ?? [];
-    const menuDishes = restaurantDishes.map(dish => ({
-      ...dish,
-      blocked_for_you: blockReason(profile, dish),
-    }));
     return {
       restaurant: toPublicRestaurant(restaurant),
-      dishes: menuDishes,
+      dishes: restaurantDishes.map(dish => ({ ...dish, blocked_for_you: blockReason(profile, dish) })),
       allergen_notice: ALLERGEN_NOTICE,
     };
   }
@@ -493,11 +294,8 @@ export class CommerceService implements OrderingService {
       return this.cartWith(q, uid);
     }
     const restaurant = this.requireRestaurant(dish.restaurant_id);
-    if (!restaurant.is_open) throw new HttpError(400, 'Restaurant is closed');
     const profile = await this.profileWith(q, uid);
-    if (restaurant.city.toLowerCase() !== profile.city.trim().toLowerCase()) {
-      throw new HttpError(400, 'Restaurant is unavailable in your current city');
-    }
+    this.requireServiceableRestaurant(restaurant, profile, 'Restaurant is unavailable in your current city');
     const blocked = blockReason(profile, dish);
     if (blocked) throw new HttpError(400, blocked);
     const currentCart = await this.cartWith(q, uid);
@@ -517,6 +315,13 @@ export class CommerceService implements OrderingService {
     return this.setCartItemWith(this.db, uid, dishId, quantity);
   }
 
+  private requireServiceableRestaurant(restaurant: Restaurant, profile: Profile, unavailableMessage: string): void {
+    if (!restaurant.is_open) throw new HttpError(400, 'Restaurant is closed');
+    if (!sameCity(restaurant.city, profile.city)) {
+      throw new HttpError(400, unavailableMessage);
+    }
+  }
+
   private async validateCartWith(
     q: Queryable,
     uid: string,
@@ -527,10 +332,11 @@ export class CommerceService implements OrderingService {
       throw new HttpError(400, 'Cart is empty');
     }
     const restaurant = this.requireRestaurant(currentCart.restaurant_id);
-    if (!restaurant.is_open) throw new HttpError(400, 'Restaurant is closed');
-    if (restaurant.city.toLowerCase() !== profile.city.trim().toLowerCase()) {
-      throw new HttpError(400, 'Cart restaurant is unavailable in your current city');
-    }
+    this.requireServiceableRestaurant(
+      restaurant,
+      profile,
+      'Cart restaurant is unavailable in your current city',
+    );
     for (const item of currentCart.items) {
       const blocked = blockReason(profile, this.requireDish(item.dish_id));
       if (blocked) throw new HttpError(400, blocked);
@@ -538,11 +344,15 @@ export class CommerceService implements OrderingService {
     return { cart: currentCart, restaurant, profile };
   }
 
+  private async setPreviewStage(tx: Queryable, previewId: string, stage: number): Promise<void> {
+    await tx.query('UPDATE previews SET stage = $1 WHERE id = $2', [stage, previewId]);
+  }
+
   private async previewWith(q: Queryable, uid: string): Promise<Preview> {
     const { cart, restaurant, profile } = await this.validateCartWith(q, uid);
     const eta_minutes = this.computeEta(cart, profile, restaurant);
     const preview_id = generateId();
-    const expires = Date.now() + PREVIEW_TTL_MS;
+    const expires = this.now() + PREVIEW_TTL_MS;
     await q.query('INSERT INTO previews (id, user_id, cart, expires) VALUES ($1, $2, $3, $4)', [
       preview_id,
       uid,
@@ -555,8 +365,9 @@ export class CommerceService implements OrderingService {
       eta_minutes,
       expires,
       budget: profile.budget ?? null,
-      over_budget: profile.budget != null && cart.total > profile.budget,
+      over_budget: isOverBudget(cart.total, profile.budget),
       second_confirmation_required: cart.total > HIGH_VALUE_THRESHOLD_INR,
+      next_approval: nextApprovalFor(STAGE_INITIAL, cart.total, profile.budget),
       allergen_notice: ALLERGEN_NOTICE,
     };
   }
@@ -574,7 +385,7 @@ export class CommerceService implements OrderingService {
         [previewId, uid],
       );
       const row = rows[0];
-      if (!row || Number(row.used) || Number(row.expires) <= Date.now()) {
+      if (!row || Number(row.used) || Number(row.expires) <= this.now()) {
         throw new HttpError(400, 'Preview invalid, expired or already used');
       }
       const { cart, restaurant, profile } = await this.validateCartWith(tx, uid);
@@ -587,7 +398,7 @@ export class CommerceService implements OrderingService {
       const order_id = generateId();
       await tx.query(
         'INSERT INTO orders (id, user_id, preview_id, cart, created) VALUES ($1, $2, $3, $4, $5)',
-        [order_id, uid, previewId, row.cart, Date.now()],
+        [order_id, uid, previewId, row.cart, this.now()],
       );
       await tx.query('UPDATE previews SET used = 1 WHERE id = $1', [previewId]);
       await tx.query('DELETE FROM cart WHERE user_id = $1', [uid]);
@@ -601,7 +412,7 @@ export class CommerceService implements OrderingService {
       };
     });
     if (result.outcome === 'placed') {
-      this.emitOrderChange({ type: 'placed', uid, orderId: result.order_id });
+      this.history.emit({ type: 'placed', uid, orderId: result.order_id });
     }
     return result;
   }
@@ -612,15 +423,16 @@ export class CommerceService implements OrderingService {
     cart: Cart,
     profile: Profile,
     approval: Approval,
-  ): Promise<Extract<PlaceResult, { outcome: 'budget_approved' | 'second_confirmation_required' }> | null> {
+  ): Promise<ApprovalGateResult | null> {
     const stage = Number(row.stage);
-    const needsBudgetGate = stage === STAGE_INITIAL && profile.budget != null && cart.total > profile.budget;
+    const needsBudgetGate = stage === STAGE_INITIAL && isOverBudget(cart.total, profile.budget);
     if (needsBudgetGate) {
       if (approval !== 'approve') throw new HttpError(400, 'Explicit budget approval required');
-      await tx.query('UPDATE previews SET stage = $1 WHERE id = $2', [STAGE_BUDGET_APPROVED, row.id]);
+      await this.setPreviewStage(tx, row.id, STAGE_BUDGET_APPROVED);
       return {
         outcome: 'budget_approved',
         budget_approved: true,
+        next_approval: nextApprovalFor(STAGE_BUDGET_APPROVED, cart.total, profile.budget),
         message: 'Budget exception approved. Review and confirm the order separately.',
       };
     }
@@ -628,10 +440,11 @@ export class CommerceService implements OrderingService {
     const readyForOrderApproval = stage === STAGE_INITIAL || stage === STAGE_BUDGET_APPROVED;
     if (readyForOrderApproval && approval === 'approve') {
       if (cart.total > HIGH_VALUE_THRESHOLD_INR) {
-        await tx.query('UPDATE previews SET stage = $1 WHERE id = $2', [STAGE_FIRST_CONFIRMED, row.id]);
+        await this.setPreviewStage(tx, row.id, STAGE_FIRST_CONFIRMED);
         return {
           outcome: 'second_confirmation_required',
           second_confirmation_required: true,
+          next_approval: nextApprovalFor(STAGE_FIRST_CONFIRMED, cart.total, profile.budget),
           message: 'Confirm this order a second time.',
         };
       }
@@ -644,35 +457,29 @@ export class CommerceService implements OrderingService {
     throw new HttpError(400, 'Explicit approval required');
   }
 
-  private async recentOrdersWith(q: Queryable, uid: string, limit = 1): Promise<TrackedOrder[]> {
-    const { rows } = await q.query<OrderRow>(
-      'SELECT id, cart, created, cancelled FROM orders WHERE user_id = $1 ORDER BY created DESC, seq DESC LIMIT $2',
-      [uid, limit],
-    );
-    return rows.map(row => this.toTrackedOrder(row));
-  }
-
   async recentOrders(uid: string, limit = 1): Promise<TrackedOrder[]> {
     await this.init();
-    return this.recentOrdersWith(this.db, uid, limit);
+    return this.history.recent(this.db, uid, limit);
   }
 
   async orderPreferences(uid: string, restaurantQuery?: string): Promise<OrderPreferences> {
     await this.init();
     const [orders, userProfile] = await Promise.all([
-      this.recentOrdersWith(this.db, uid, PREFERENCE_HISTORY_LIMIT),
+      this.history.recent(this.db, uid, PREFERENCE_HISTORY_LIMIT),
       this.profileWith(this.db, uid),
     ]);
     return deriveOrderPreferences(orders, this.catalog, userProfile, restaurantQuery);
   }
 
+  private async requireEmptyCart(tx: Queryable, uid: string, message: string): Promise<void> {
+    if ((await this.cartWith(tx, uid)).items.length) throw new HttpError(400, message);
+  }
+
   async orderUsual(uid: string, restaurantQuery?: string): Promise<UsualOrderPreview> {
     await this.init();
     return this.db.transaction(async tx => {
-      if ((await this.cartWith(tx, uid)).items.length) {
-        throw new HttpError(400, 'Your cart already has items. Empty it before ordering your usual.');
-      }
-      const orders = await this.recentOrdersWith(tx, uid, PREFERENCE_HISTORY_LIMIT);
+      await this.requireEmptyCart(tx, uid, 'Your cart already has items. Empty it before ordering your usual.');
+      const orders = await this.history.recent(tx, uid, PREFERENCE_HISTORY_LIMIT);
       const userProfile = await this.profileWith(tx, uid);
       const prefs = deriveOrderPreferences(orders, this.catalog, userProfile, restaurantQuery);
       const match = prefs.usual_orders[0];
@@ -696,43 +503,31 @@ export class CommerceService implements OrderingService {
 
   async orderSnapshot(uid: string, orderId: string): Promise<OrderSnapshot> {
     await this.init();
-    const { rows } = await this.db.query<OrderRow>(
-      'SELECT id, cart, created, cancelled FROM orders WHERE id = $1 AND user_id = $2',
-      [orderId, uid],
-    );
-    const row = rows[0];
-    if (!row) throw new HttpError(404, 'Order not found');
-    const userProfile = await this.profileWith(this.db, uid);
-    return this.toOrderSnapshot(row, userProfile);
+    const row = await this.history.loadRow(this.db, uid, orderId);
+    return this.history.snapshot(row, await this.profileWith(this.db, uid));
   }
 
   async activeOrders(uid: string): Promise<OrderSnapshot[]> {
     await this.init();
-    const cutoff = Date.now() - this.orderStageStepMs * (ORDER_STATUSES.length - 1);
-    const { rows } = await this.db.query<OrderRow>(
-      'SELECT id, cart, created, cancelled FROM orders WHERE user_id = $1 AND cancelled = 0 AND created > $2 ORDER BY created DESC, seq DESC LIMIT 10',
-      [uid, cutoff],
-    );
+    const rows = await this.history.activeRows(this.db, uid);
     if (!rows.length) return [];
     const userProfile = await this.profileWith(this.db, uid);
     return rows
-      .map(row => this.toOrderSnapshot(row, userProfile))
+      .map(row => this.history.snapshot(row, userProfile))
       .filter(order => order.status !== 'DELIVERED' && order.status !== 'CANCELLED');
   }
 
   async repeatLast(uid: string): Promise<Preview> {
     await this.init();
     return this.db.transaction(async tx => {
-      if ((await this.cartWith(tx, uid)).items.length) {
-        throw new HttpError(400, 'Your cart already has items. Empty it before repeating your last order.');
-      }
-      const [lastOrder] = await this.recentOrdersWith(tx, uid);
+      await this.requireEmptyCart(tx, uid, 'Your cart already has items. Empty it before repeating your last order.');
+      const [lastOrder] = await this.history.recent(tx, uid);
       if (!lastOrder) throw new HttpError(404, 'You have no previous orders.');
       const restaurant = lastOrder.cart.restaurant_id
         ? this.catalog.restaurantsById.get(lastOrder.cart.restaurant_id)
         : undefined;
       const userProfile = await this.profileWith(tx, uid);
-      if (restaurant?.city.toLowerCase() !== userProfile.city.trim().toLowerCase()) {
+      if (!restaurant || !sameCity(restaurant.city, userProfile.city)) {
         throw new HttpError(400, 'That restaurant is unavailable in your current city.');
       }
       for (const item of lastOrder.cart.items) {
@@ -744,13 +539,7 @@ export class CommerceService implements OrderingService {
 
   async track(uid: string, orderId: string): Promise<TrackedOrder> {
     await this.init();
-    const { rows } = await this.db.query<OrderRow>(
-      'SELECT id, cart, created, cancelled FROM orders WHERE id = $1 AND user_id = $2',
-      [orderId, uid],
-    );
-    const row = rows[0];
-    if (!row) throw new HttpError(404, 'Order not found');
-    return this.toTrackedOrder(row);
+    return this.history.tracked(await this.history.loadRow(this.db, uid, orderId));
   }
 
   async cancel(uid: string, orderId: string): Promise<TrackedOrder> {
@@ -760,7 +549,7 @@ export class CommerceService implements OrderingService {
       throw new HttpError(400, 'Order is no longer eligible for cancellation');
     }
     await this.db.query('UPDATE orders SET cancelled = 1 WHERE id = $1 AND user_id = $2', [orderId, uid]);
-    this.emitOrderChange({ type: 'cancelled', uid, orderId });
+    this.history.emit({ type: 'cancelled', uid, orderId });
     return { ...order, status: 'CANCELLED' };
   }
 }

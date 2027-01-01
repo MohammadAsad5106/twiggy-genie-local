@@ -29,8 +29,6 @@ export type ChatMessage =
 
 export type PendingPreview = {
   preview: Preview;
-  awaitingSecondConfirmation: boolean;
-  budgetApproved?: boolean;
 };
 
 export type Session = {

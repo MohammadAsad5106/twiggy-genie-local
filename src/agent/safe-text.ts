@@ -1,4 +1,4 @@
-import type { Catalog, Profile } from '../catalog.js';
+import { sameCity, type Catalog, type Profile } from '../catalog.js';
 
 export type ModelProfile = {
   city: string | null;
@@ -61,8 +61,8 @@ export function qualifyAllergenClaims(text: string): string {
 
 /** Sanitize saved profile to recognized catalogue values for LLM prompt context. */
 export function buildModelProfile(catalog: Catalog, profile: Profile): ModelProfile {
-  const normalizedCity = profile.city.trim().toLowerCase();
-  const city = catalog.restaurants.find(item => item.city.toLowerCase() === normalizedCity)?.city ?? null;
+  const city =
+    catalog.restaurants.find(item => sameCity(item.city, profile.city))?.city ?? null;
   const allergens = catalog.knownAllergens.filter(known =>
     profile.allergens.some(saved => saved.toLowerCase() === known.toLowerCase()),
   );

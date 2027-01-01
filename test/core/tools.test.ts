@@ -1,21 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 import { CommerceService } from '../../src/commerce.js';
-import { HttpError } from '../../src/http/errors.js';
+import { createMemoryDatabase } from '../support/memory-db.js';
+import { HttpError } from '../../src/errors.js';
 import { runTool } from '../../src/tools.js';
 
 async function setup() {
-  const service = new CommerceService(':memory:');
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   const user = await service.register('tools@example.test', 'password123', {
     city: 'Bengaluru',
     diet: 'veg',
     allergens: [],
   });
-  return { service, uid: user.id };
+  return { db, service, uid: user.id };
 }
 
 test('runTool dispatches all commerce tools asynchronously with typed returns', async () => {
-  const { service, uid } = await setup();
+  const { db, service, uid } = await setup();
   try {
     const search = await runTool(service, uid, 'search_restaurants', { query: 'dosa', limit: 3 });
     assert.ok(search.length > 0);
@@ -23,7 +26,7 @@ test('runTool dispatches all commerce tools asynchronously with typed returns', 
     const menu = await runTool(service, uid, 'get_menu', { restaurant_id: 'R001' });
     assert.equal(menu.restaurant.id, 'R001');
 
-    const added = await runTool(service, uid, 'add_to_cart', { dish_id: 'D0001', quantity: 2 });
+    const added = await runTool(service, uid, 'set_cart_item', { dish_id: 'D0001', quantity: 2 });
     assert.equal(added.items[0].qty, 2);
 
     const viewed = await runTool(service, uid, 'view_cart', {});
@@ -48,22 +51,26 @@ test('runTool dispatches all commerce tools asynchronously with typed returns', 
     const timed = await runTool(service, uid, 'suggest_by_time', {});
     assert.ok(timed.suggestions.length > 0);
   } finally {
-    await service.close();
+    await db.close();
   }
 });
 
 test('runTool rejects unknown tools with 404 and invalid arguments with 400', async () => {
-  const { service, uid } = await setup();
+  const { db, service, uid } = await setup();
   try {
     await assert.rejects(
       () => runTool(service, uid, 'nonexistent_tool', {}),
       (err: unknown) => err instanceof HttpError && err.status === 404,
     );
     await assert.rejects(
-      () => runTool(service, uid, 'add_to_cart', { dish_id: 'D0001', quantity: 99 }),
+      () => runTool(service, uid, 'set_cart_item', { dish_id: 'D0001', quantity: 99 }),
       (err: unknown) => err instanceof HttpError && err.status === 400 && /Invalid arguments/.test(err.message),
     );
+    await assert.rejects(
+      () => runTool(service, uid, 'search_restaurants', { min_price: -1 }),
+      (err: unknown) => err instanceof HttpError && err.status === 400 && /min_price/.test(err.message),
+    );
   } finally {
-    await service.close();
+    await db.close();
   }
 });

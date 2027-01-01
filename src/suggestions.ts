@@ -68,7 +68,7 @@ const PERIOD_KEYWORDS: Record<MealPeriod, RegExp> = {
   'late night': /\b(thali|biryani|curry|rice|roti|paneer|roll|sandwich)\b/i,
 };
 
-const CITY_COORDINATES: Readonly<Record<string, readonly [number, number]>> = {
+const CITY_COORDINATES: Readonly<Partial<Record<string, readonly [number, number]>>> = {
   bengaluru: [12.9716, 77.5946],
   mumbai: [19.076, 72.8777],
   delhi: [28.6139, 77.209],
@@ -76,6 +76,9 @@ const CITY_COORDINATES: Readonly<Record<string, readonly [number, number]>> = {
   pune: [18.5204, 73.8567],
   chennai: [13.0827, 80.2707],
 };
+
+const HOT_THRESHOLD_C = 30;
+const COOL_THRESHOLD_C = 22;
 
 function mealPeriodForHour(hour: number): MealPeriod {
   if (hour >= 5 && hour < 11) return 'breakfast';
@@ -85,12 +88,18 @@ function mealPeriodForHour(hour: number): MealPeriod {
   return 'late night';
 }
 
+// Single owner of the hot/cool cut-offs, shared by the Open-Meteo classifier
+// and the wttr.in fallback so the two providers cannot drift apart.
+function conditionForTemperature(temperature: number): WeatherCondition {
+  if (temperature >= HOT_THRESHOLD_C) return 'hot';
+  if (temperature <= COOL_THRESHOLD_C) return 'cool';
+  return 'mild';
+}
+
 function classifyWeather(temperature: number, code: number): WeatherCondition {
   const isRain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || (code >= 95 && code <= 99);
   if (isRain) return 'rainy';
-  if (temperature >= 30) return 'hot';
-  if (temperature <= 22) return 'cool';
-  return 'mild';
+  return conditionForTemperature(temperature);
 }
 
 function weatherKeywordPattern(condition: WeatherCondition): RegExp | undefined {
@@ -114,13 +123,7 @@ async function fetchWttrFallback(city: string, fetcher: typeof fetch): Promise<W
   if (!Number.isFinite(temperature) || !Number.isFinite(code)) {
     throw new Error('wttr.in returned invalid numeric fields');
   }
-  const condition: WeatherCondition = WTTR_RAIN_CODES.has(code)
-    ? 'rainy'
-    : temperature >= 30
-      ? 'hot'
-      : temperature <= 22
-        ? 'cool'
-        : 'mild';
+  const condition = WTTR_RAIN_CODES.has(code) ? 'rainy' : conditionForTemperature(temperature);
   return { temperature, condition, source: 'wttr.in' };
 }
 
@@ -196,54 +199,80 @@ export async function timeSuggestions(service: OrderingService, uid: string, opt
   };
 }
 
+function limitBaseSuggestions(base: TimeSuggestionsResult, limit: number): TimeSuggestionsResult {
+  return { ...base, suggestions: base.suggestions.slice(0, limit) };
+}
+
+async function resolveWeatherSnapshot(
+  city: string,
+  coordinates: readonly [number, number],
+  fetcher: typeof fetch,
+  options: WeatherSuggestionsOptions,
+  useLiveCache: boolean,
+): Promise<WeatherSnapshot> {
+  const cached = useLiveCache ? weatherCache.get(city) : undefined;
+  if (cached && cached.expires > Date.now()) return cached.snapshot;
+  const snapshot = await fetchWeatherSnapshot(city, coordinates, fetcher, options.weatherApiBase, useLiveCache);
+  if (useLiveCache) {
+    weatherCache.set(city, { snapshot, expires: Date.now() + WEATHER_CACHE_TTL_MS });
+  }
+  return snapshot;
+}
+
+function withWeather(
+  base: TimeSuggestionsResult,
+  snapshot: WeatherSnapshot,
+  limit: number,
+): WeatherSuggestionsResult {
+  const pattern = weatherKeywordPattern(snapshot.condition);
+  const suggestions = base.suggestions
+    .map(item => ({ ...item, weather_match: Boolean(pattern?.test(item.name)) }))
+    .sort((a, b) => Number(b.weather_match) - Number(a.weather_match))
+    .slice(0, limit);
+  return {
+    ...base,
+    suggestions,
+    weather: {
+      temperature_c: snapshot.temperature,
+      condition: snapshot.condition,
+      source: snapshot.source,
+      location: 'city centre',
+    },
+  };
+}
+
+function withoutWeather(
+  fallback: TimeSuggestionsResult,
+  weatherUnavailable: string,
+): WeatherSuggestionsResult {
+  return { ...fallback, weather: null, weather_unavailable: weatherUnavailable };
+}
+
 export async function weatherSuggestions(service: OrderingService, uid: string, options?: WeatherSuggestionsOptions): Promise<WeatherSuggestionsResult> {
   const opts = options ?? {};
   const now = opts.now ?? new Date();
   const limit = opts.limit ?? DEFAULT_SUGGESTION_LIMIT;
   const fetcher = opts.fetcher ?? fetch;
   const base = await timeSuggestions(service, uid, { now, limit: WEATHER_CANDIDATE_POOL });
-  const fallback = { ...base, suggestions: base.suggestions.slice(0, limit) };
+  const fallback = limitBaseSuggestions(base, limit);
   const city = (await service.profile(uid)).city.trim().toLowerCase();
   const coordinates = CITY_COORDINATES[city];
   if (!coordinates) {
-    return {
-      ...fallback,
-      weather: null,
-      weather_unavailable: 'Weather is unavailable for this city; these suggestions use the time of day.',
-    };
+    return withoutWeather(
+      fallback,
+      'Weather is unavailable for this city; these suggestions use the time of day.',
+    );
   }
   try {
     const useLiveCache = !opts.fetcher && !opts.weatherApiBase;
-    const cached = useLiveCache ? weatherCache.get(city) : undefined;
-    const snapshot =
-      cached && cached.expires > Date.now()
-        ? cached.snapshot
-        : await fetchWeatherSnapshot(city, coordinates, fetcher, opts.weatherApiBase, useLiveCache);
-    if (useLiveCache) {
-      weatherCache.set(city, { snapshot, expires: Date.now() + WEATHER_CACHE_TTL_MS });
-    }
-    const pattern = weatherKeywordPattern(snapshot.condition);
-    const suggestions = base.suggestions
-      .map(item => ({ ...item, weather_match: Boolean(pattern?.test(item.name)) }))
-      .sort((a, b) => Number(b.weather_match) - Number(a.weather_match))
-      .slice(0, limit);
-    return {
-      ...base,
-      suggestions,
-      weather: {
-        temperature_c: snapshot.temperature,
-        condition: snapshot.condition,
-        source: snapshot.source,
-        location: 'city centre',
-      },
-    };
+    const snapshot = await resolveWeatherSnapshot(city, coordinates, fetcher, opts, useLiveCache);
+    return withWeather(base, snapshot, limit);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     process.stderr.write(`[suggestions] Weather lookup failed (${city}): ${detail}\n`);
-    return {
-      ...fallback,
-      weather: null,
-      weather_unavailable: 'Weather is temporarily unavailable; these suggestions use the time of day.',
-    };
+    return withoutWeather(
+      fallback,
+      'Weather is temporarily unavailable; these suggestions use the time of day.',
+    );
   }
 }

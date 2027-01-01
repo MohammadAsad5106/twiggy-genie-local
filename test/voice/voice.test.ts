@@ -5,6 +5,8 @@ import { once } from 'node:events';
 import { WebSocket, type WebSocketServer } from 'ws';
 import { installVoice } from '../../src/voice/voice.js';
 import type { Sarvam } from '../../src/voice/sarvam.js';
+import { HttpError } from '../../src/errors.js';
+import { LOOPBACK_HOST, loopbackWsUrl } from '../support/constants.js';
 
 const LOCAL_ORIGIN = ['http', 'localhost'].join('://');
 const AUDIO_CHUNK_BYTES = 8_000;
@@ -107,15 +109,15 @@ class VoiceTestRig {
     this.wss = installVoice(this.server, {
       provider: this.configured ? this.buildProvider() : null,
       userForToken: token => {
-        if (token !== 'valid') throw new Error('invalid');
+        if (token !== 'valid') throw new HttpError(401, 'Unauthorized');
         return 'user';
       },
       allowedOrigin: (_host, origin) => origin === LOCAL_ORIGIN,
     });
-    await new Promise<void>(resolve => this.server.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>(resolve => this.server.listen(0, LOOPBACK_HOST, resolve));
     const address = this.server.address();
     if (!address || typeof address === 'string') throw new Error('missing address');
-    this.wsBase = `ws://127.0.0.1:${address.port}`;
+    this.wsBase = loopbackWsUrl(address.port);
     return this;
   }
 

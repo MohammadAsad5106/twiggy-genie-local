@@ -1,157 +1,137 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { AddressInfo } from 'node:net';
-import type { Preview, PlaceResult } from '../../src/commerce.js';
-import type { OrderStatusEvent } from '../../src/http/order-stream.js';
-import { createApp } from '../../src/http/server.js';
-import type { OrderPreferences } from '../../src/preferences.js';
+import type { PlaceResult, Preview } from '../../src/commerce.js';
+import type { OrderPreferences } from '../../src/order-model.js';
+import { jsonHeaders, registerAt, startTestServer, type TestServer } from '../support/http.js';
+import { collectOrderEvents } from '../support/sse.js';
 
-async function collectSseEvents(
-  response: Response,
-  stopWhen: (events: OrderStatusEvent[]) => boolean,
-  timeoutMs = 3_000,
-): Promise<OrderStatusEvent[]> {
-  const reader = response.body?.getReader();
-  assert.ok(reader, 'Expected readable SSE response body');
-  const decoder = new TextDecoder();
-  const events: OrderStatusEvent[] = [];
-  let buffer = '';
+type StreamSetup = TestServer & { token: string; headers: Record<string, string> };
 
-  const timer = setTimeout(() => {
-    void reader.cancel();
-  }, timeoutMs);
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split(/\r?\n\r?\n/);
-      buffer = blocks.pop() ?? '';
-      for (const block of blocks) {
-        const type = /^event: (.*)$/m.exec(block)?.[1];
-        const data = /^data: (.*)$/m.exec(block)?.[1];
-        if (type === 'order_status' && data) {
-          events.push(JSON.parse(data) as OrderStatusEvent);
-          if (stopWhen(events)) return events;
-        }
-      }
-    }
-  } finally {
-    clearTimeout(timer);
-    await reader.cancel().catch(() => {});
-  }
-  return events;
+/** Start an app with fast stage transitions and one registered customer. */
+async function setupStreamTest(stepMs = 250): Promise<StreamSetup> {
+  const server = await startTestServer({ orderStageStepMs: stepMs });
+  const token = await registerAt(server.base, 'live');
+  return { ...server, token, headers: jsonHeaders(token) };
 }
 
-test('GET /api/orders/stream pushes live stage transitions and cancellation via SSE, and GET /api/preferences exposes usuals', async () => {
-  const instance = createApp({ databaseUrl: ':memory:', orderStageStepMs: 40 });
-  await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(instance.server.address() as AddressInfo).port}`;
+/** Add one dosa to the cart, review it and place it with a single approval. */
+async function placeOrder(base: string, headers: Record<string, string>): Promise<PlaceResult> {
+  await fetch(`${base}/api/tools/set_cart_item`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
+  });
+  const preview = (await fetch(`${base}/api/tools/preview_order`, {
+    method: 'POST',
+    headers,
+    body: '{}',
+  }).then(r => r.json())) as Preview;
+  return fetch(`${base}/api/tools/place_order`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ preview_id: preview.preview_id, approval: 'approve' }),
+  }).then(r => r.json()) as Promise<PlaceResult>;
+}
 
+/** Open an authenticated SSE stream that aborts when the returned controller aborts. */
+function openStream(base: string, token: string) {
+  const abort = new AbortController();
+  const response = fetch(`${base}/api/orders/stream`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: abort.signal,
+  });
+  return { abort, response };
+}
+
+test('order stream and preferences require authentication and reject an unknown order filter', async () => {
+  const { instance, base, headers } = await setupStreamTest();
   try {
     assert.equal((await fetch(`${base}/api/orders/stream`)).status, 401);
     assert.equal((await fetch(`${base}/api/preferences`)).status, 401);
 
-    const profile = { city: 'Bengaluru', diet: 'veg', allergens: [] };
-    const reg = (await fetch(`${base}/api/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'live@example.test', password: 'password123', profile }),
-    }).then(r => r.json())) as { token: string };
-
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${reg.token}` };
-
-    // Unknown order_id filter returns 404 before opening stream.
+    // Unknown order_id filter returns 404 before opening the stream.
     assert.equal(
       (await fetch(`${base}/api/orders/stream?order_id=nonexistent`, { headers })).status,
       404,
     );
+  } finally {
+    await instance.close();
+    await instance.db.close();
+  }
+});
 
-    // Open SSE stream before placing an order.
-    const abort = new AbortController();
-    const streamRes = await fetch(`${base}/api/orders/stream`, {
-      headers: { authorization: `Bearer ${reg.token}` },
-      signal: abort.signal,
-    });
+test('GET /api/orders/stream pushes every live stage transition for a placed order', async () => {
+  const { instance, base, token, headers } = await setupStreamTest();
+  try {
+    const { abort, response } = openStream(base, token);
+    const streamRes = await response;
     assert.equal(streamRes.status, 200);
     assert.match(streamRes.headers.get('content-type') ?? '', /text\/event-stream/);
 
-    const eventsPromise = collectSseEvents(
+    const eventsPromise = collectOrderEvents(
       streamRes,
       events => events.some(ev => ev.status === 'DELIVERED'),
     );
 
-    // Place an order while stream is connected.
-    await fetch(`${base}/api/tools/add_to_cart`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
-    });
-    const preview = (await fetch(`${base}/api/tools/preview_order`, {
-      method: 'POST',
-      headers,
-      body: '{}',
-    }).then(r => r.json())) as Preview;
-    const placed = (await fetch(`${base}/api/tools/place_order`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ preview_id: preview.preview_id, approval: 'approve' }),
-    }).then(r => r.json())) as PlaceResult;
+    // Place an order while the stream is connected.
+    const placed = await placeOrder(base, headers);
     assert.equal(placed.outcome, 'placed');
 
     const events = await eventsPromise;
     abort.abort();
-    const statuses = events.map(ev => ev.status);
-    assert.deepEqual(statuses, ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']);
+    assert.deepEqual(
+      events.map(ev => ev.status),
+      ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED'],
+    );
     assert.ok(events.every(ev => ev.order_id === (placed.outcome === 'placed' ? placed.order_id : '')));
     assert.match(events[4].message, /delivered/i);
+  } finally {
+    await instance.close();
+    await instance.db.close();
+  }
+});
 
-    // Verify GET /api/preferences reflects the completed order.
+test('GET /api/preferences exposes a completed order as a usual', async () => {
+  const { instance, base, headers } = await setupStreamTest();
+  try {
+    const placed = await placeOrder(base, headers);
+    assert.equal(placed.outcome, 'placed');
+
     const prefs = (await fetch(`${base}/api/preferences`, { headers }).then(r => r.json())) as OrderPreferences;
     assert.equal(prefs.total_orders, 1);
     assert.equal(prefs.usual_orders.length, 1);
     assert.equal(prefs.usual_orders[0].available_now, true);
     assert.match(prefs.usual_orders[0].suggestion_prompt, /^Your usual from /);
+  } finally {
+    await instance.close();
+    await instance.db.close();
+  }
+});
 
-    // Verify live cancellation push over SSE.
-    const cancelAbort = new AbortController();
-    const cancelStream = await fetch(`${base}/api/orders/stream`, {
-      headers: { authorization: `Bearer ${reg.token}` },
-      signal: cancelAbort.signal,
-    });
-    const cancelEventsPromise = collectSseEvents(
-      cancelStream,
+test('GET /api/orders/stream pushes a live cancellation', async () => {
+  const { instance, base, token, headers } = await setupStreamTest();
+  try {
+    const { abort, response } = openStream(base, token);
+    const cancelEventsPromise = collectOrderEvents(
+      await response,
       evs => evs.some(ev => ev.status === 'CANCELLED'),
     );
 
-    await fetch(`${base}/api/tools/add_to_cart`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
-    });
-    const preview2 = (await fetch(`${base}/api/tools/preview_order`, {
-      method: 'POST',
-      headers,
-      body: '{}',
-    }).then(r => r.json())) as Preview;
-    const placed2 = (await fetch(`${base}/api/tools/place_order`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ preview_id: preview2.preview_id, approval: 'approve' }),
-    }).then(r => r.json())) as PlaceResult;
-    assert.equal(placed2.outcome, 'placed');
-    if (placed2.outcome === 'placed') {
+    const placed = await placeOrder(base, headers);
+    assert.equal(placed.outcome, 'placed');
+    if (placed.outcome === 'placed') {
       await fetch(`${base}/api/tools/cancel_order`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ order_id: placed2.order_id }),
+        body: JSON.stringify({ order_id: placed.order_id }),
       });
     }
+
     const cancelEvents = await cancelEventsPromise;
-    cancelAbort.abort();
+    abort.abort();
     assert.ok(cancelEvents.some(ev => ev.status === 'CANCELLED'));
   } finally {
     await instance.close();
+    await instance.db.close();
   }
 });

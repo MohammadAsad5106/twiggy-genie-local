@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { SearchResult } from '../../src/catalog.js';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 import { CommerceService } from '../../src/commerce.js';
+import { createMemoryDatabase } from '../support/memory-db.js';
 import { chat, type StreamEventMap } from '../../src/agent/agent.js';
 import { SessionStore } from '../../src/agent/session.js';
 import { buildBudgetFallbackArgs, normalizeSearchTerm } from '../../src/search-policy.js';
@@ -9,7 +11,8 @@ import { buildBudgetFallbackArgs, normalizeSearchTerm } from '../../src/search-p
 const TEST_LLM_CONFIG = { key: 'test', model: undefined, base: undefined, custom: false };
 
 test('search treats spicy as a filter and respects price, ETA, and profile', async () => {
-  const service = new CommerceService(':memory:');
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   try {
     const uid = (
       await service.register('x@example.com', 'password123', {
@@ -34,12 +37,13 @@ test('search treats spicy as a filter and respects price, ETA, and profile', asy
       }
     }
   } finally {
-    await service.close();
+    await db.close();
   }
 });
 
 test('all restaurant descriptions are omitted from search and menus', async () => {
-  const service = new CommerceService(':memory:');
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   try {
     const uid = (
       await service.register('x@example.com', 'password123', {
@@ -56,12 +60,13 @@ test('all restaurant descriptions are omitted from search and menus', async () =
     assert.ok(other.length > 0);
     for (const row of other) assert.ok(!('description' in row));
   } finally {
-    await service.close();
+    await db.close();
   }
 });
 
 test('catalogue aliases handle sweets without hijacking restaurant names or specific dishes', async () => {
-  const service = new CommerceService(':memory:');
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   try {
     const uid = (
       await service.register('category@example.com', 'password123', {
@@ -92,7 +97,7 @@ test('catalogue aliases handle sweets without hijacking restaurant names or spec
     assert.deepEqual(await service.search(uid, { query: 'brownie dishes' }), await service.search(uid, { query: 'brownie' }));
     assert.deepEqual(await service.search(uid, { cuisine: 'Desserts', min_price: 300, max_price: 400 }), []);
   } finally {
-    await service.close();
+    await db.close();
   }
 });
 
@@ -113,7 +118,8 @@ test('price fallback respects hard minimums and retains other filters', () => {
 });
 
 test('chat recovers from an empty dessert price range in the same model tool turn', async t => {
-  const service = new CommerceService(':memory:');
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   const sessions = new SessionStore();
   const uid = (
     await service.register('range@example.com', 'password123', {
@@ -175,6 +181,6 @@ test('chat recovers from an empty dessert price range in the same model tool tur
     assert.equal((await service.cart(uid)).items.length, 0);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });

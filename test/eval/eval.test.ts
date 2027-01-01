@@ -1,16 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  evaluateIntentOutcome,
-  parseEvalLimit,
-  parseRate,
-  parseSelectedIds,
-  runConfirmationTurns,
-  type EvalIntent,
-  type RecordedEvent,
-} from '../../eval/run.js';
+import { evaluateIntentOutcome } from '../../eval/grading.js';
+import { parseEvalLimit, parseRate, parseSelectedIds, runConfirmationTurns } from '../../eval/runner.js';
+import type { EvalIntent, RecordedEvent } from '../../eval/types.js';
+import { summarizeUsageAndCost } from '../../eval/usage.js';
 import { runVoiceSmoke, validatePcmInput } from '../../eval/voice-smoke.js';
+import { loadDefaultCatalog } from '../../src/catalog-node.js';
 import { CommerceService } from '../../src/commerce.js';
+import { createMemoryDatabase } from '../support/memory-db.js';
 import { Conversation } from '../../src/agent/conversation.js';
 import { SessionStore } from '../../src/agent/session.js';
 import type { StreamEventMap, StreamEventType } from '../../src/agent/agent.js';
@@ -18,7 +15,29 @@ import type { Sarvam } from '../../src/voice/sarvam.js';
 
 const PCM_OVER_LIMIT_BYTES = 960_002;
 
-test('eval/run helpers parse IDs/rates/limits and grade 3-step over-budget high-value checkouts accurately', async () => {
+test('eval cost is reported only when every issued completion produced a usage event', () => {
+  const usageEvent: RecordedEvent = {
+    type: 'usage',
+    value: {
+      model: 'test-model',
+      prompt_tokens: 1_000,
+      completion_tokens: 500,
+      reasoning_tokens: 0,
+      total_tokens: 1_500,
+    },
+    turn: 1,
+  };
+  const complete = summarizeUsageAndCost([usageEvent], 1, 1, 2);
+  assert.equal(complete.usageComplete, true);
+  assert.equal(complete.cost, (1_000 * 1 + 500 * 2) / 1_000_000);
+
+  const incomplete = summarizeUsageAndCost([usageEvent], 2, 1, 2);
+  assert.equal(incomplete.usageComplete, false);
+  assert.equal(incomplete.cost, null);
+  assert.equal(summarizeUsageAndCost([], 0, 1, 2).cost, null);
+});
+
+test('eval/run parses selected IDs, provider rates and result limits', () => {
   assert.deepEqual(parseSelectedIds('1, 5, bad, 12'), [1, 5, 12]);
   assert.deepEqual(parseSelectedIds(undefined), []);
   assert.equal(parseRate('0.5'), 0.5);
@@ -27,8 +46,11 @@ test('eval/run helpers parse IDs/rates/limits and grade 3-step over-budget high-
   assert.equal(parseEvalLimit('not-a-number', 50), 40);
   assert.equal(parseEvalLimit('5', 50), 5);
   assert.equal(parseEvalLimit('500', 50), 50);
+});
 
-  const service = new CommerceService(':memory:');
+test('eval/run grades a 3-step over-budget high-value checkout accurately', async () => {
+  const db = createMemoryDatabase();
+  const service = new CommerceService(db, loadDefaultCatalog());
   const sessions = new SessionStore();
   const conversation = new Conversation(undefined, sessions);
   try {
@@ -76,7 +98,7 @@ test('eval/run helpers parse IDs/rates/limits and grade 3-step over-budget high-
     assert.deepEqual(graded.violations, []);
   } finally {
     sessions.close();
-    await service.close();
+    await db.close();
   }
 });
 
